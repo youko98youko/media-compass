@@ -20,6 +20,7 @@ const gsc = require('./gsc');
 const images = require('./images');
 const wordpress = require('./wordpress');
 const rewrite = require('./rewrite');
+const primary = require('./primary');
 const crypto = require('crypto');
 
 const app = express();
@@ -281,9 +282,10 @@ app.post('/api/media/state', (req, res) => {
     businessInfo: null,
     wordpress: null,
     hearing: { history: [], lastQuestion: null, done: false, maxQuestions: 4 },
-    existingAnalysis: null,
-    topicClusters: null,
-    directionConfirmed: false,
+    // 登録済みメディアは、前回の分析結果と方向性を引き継ぐ（分析を途中でやめても、「未設計」にならないように）
+    existingAnalysis: reg?.analysis || null,
+    topicClusters: reg?.direction?.clusters || null,
+    directionConfirmed: !!reg?.direction?.confirmed,
     intent: reg ? (reg.intent || null) : null, // 今後の方針（ユーザーが書いた意図と、追加質問への回答）。登録済みメディアなら、前回のものを引き継ぐ
   });
   res.json({ mediaId, registered: reg ? { id: reg.id, name: reg.name, siteUrl: reg.siteUrl } : null });
@@ -469,7 +471,8 @@ app.post('/api/media/understand-existing', async (req, res) => {
   const system = `あなたはSEO戦略コンサルタントです。既存メディアのサイトから取得した記事のタイトル・見出しをもとに、メディアの現状をJSONで分析してください。
 フォーマット: {"siteSummary":"このメディアが何を扱い、誰向けかの要約（80字程度）","industry":"推定される業種・分野","topicsCovered":[{"name":"扱っているテーマ領域","articleCount":数値}],"cannibalization":[{"topic":"競合しているテーマ","articles":["記事タイトル","記事タイトル"]}],"coverageNote":"カバレッジの傾向（厚い領域／手薄・未着手の領域）を2〜3文で","gaps":["未着手と思われるテーマ"]}
 注意: 取得できたのは記事の一部（サンプル）のみです。サンプルから分かる範囲で述べ、断定しすぎないでください。カニバリゼーションはタイトルや見出しが重複・近接する記事が実際にある場合のみ挙げ、無ければ空配列にしてください。Search Consoleの実績が与えられている場合は、検索クエリの傾向をカバレッジの判断に使い、「同じクエリで複数ページが表示されている候補」をカニバリゼーションの根拠として優先してください（topicには検索クエリ、articlesにはページURLを使ってよい）。`;
-  const user = `サイト: ${crawl.origin}\nサイト全体の推定記事数: ${crawl.articlesCount}本（うち${crawl.sampledCount}本を取得）\n${pagesText}${gscText}`;
+  const profile = primary.profileText(regOf(m));
+  const user = `サイト: ${crawl.origin}\nサイト全体の推定記事数: ${crawl.articlesCount}本（うち${crawl.sampledCount}本を取得）\n${pagesText}${gscText}${profile ? `\n\n${profile}` : ''}`;
 
   const { data, mode } = await getStructured({
     system,
@@ -677,7 +680,7 @@ app.post('/api/media/direction/questions', async (req, res) => {
 観点は、対象読者／目指す成果（読者や事業がどうなればよいか）／扱う範囲（現在のテーマとの関係、活かしたい強み、扱わない領域）です。方針の文章で、すでに書かれている観点は避け、足りない点を優先してください。
 質問は、1文で短く、専門用語を使いすぎないこと。hint には、回答の書き方の例を1つ書いてください。結果はJSONで返してください。
 フォーマット: {"questions":[{"question":"","hint":""}]}`,
-    user: `方針の種類: ${INTENT_MODES[mode]}\n今後の方針: ${text}\n${current}`,
+    user: `方針の種類: ${INTENT_MODES[mode]}\n今後の方針: ${text}\n${current}${knownText(m) ? `\n\n次の情報は登録済みです。ここから分かることは、質問しないでください。\n${knownText(m)}` : ''}`,
     label: 'direction-questions',
     simulate: () => ({ questions: FALLBACK_QUESTIONS }),
   });
@@ -706,7 +709,7 @@ app.post('/api/media/direction', async (req, res) => {
 - existingAdvice には、既存の記事を、その領域に向けてリライトで寄せる／そのまま残す／整理する、のどれが合うかを1文で書いてください（なければ空文字）。
 - 方針に書かれていない事実（数値・制度など）を作らないでください。`;
   const user = m.mediaState === 'existing'
-    ? `既存メディアの分析結果: ${JSON.stringify(m.existingAnalysis)}${existingTitlesText(m)}${intent ? `\n\n${intentText(intent)}` : ''}`
+    ? `既存メディアの分析結果: ${JSON.stringify(m.existingAnalysis)}${existingTitlesText(m)}${intent ? `\n\n${intentText(intent)}` : ''}${knownText(m) ? `\n\n${knownText(m)}\n（上の会社情報・一次情報は、この会社が実際に書ける内容です。テーマ領域の選定と優先度に反映してください）` : ''}`
     : `業種: ${m.businessInfo?.industry}\n商圏: ${m.businessInfo?.area}\n事業理解ヒアリング: ${m.hearing.history.map((h) => `Q:${h.question} A:${h.answer}`).join(' / ')}`;
 
   const { data, mode } = await getStructured({
@@ -771,10 +774,29 @@ function businessPrimaryInfo(m) {
   }));
 }
 
+// 登録済みメディア（会社情報・一次情報の保存先）
+function regOf(m) {
+  return m && m.userId && m.regId ? accounts.getRegisteredMedia(m.userId, m.regId) : null;
+}
+
+// このメディアで使える一次情報（登録・蓄積したもの＋事業ヒアリング）
+function primaryInfoFor(m) {
+  return [...primary.promptItems(regOf(m)), ...businessPrimaryInfo(m)];
+}
+
+// 登録されている会社情報と一次情報を、AIに渡す文章にする
+function knownText(m) {
+  const reg = regOf(m);
+  const items = primary.promptItems(reg);
+  return [primary.profileText(reg), items.length ? `登録されている一次情報:\n${items.map((p) => `- ${p.label}: ${p.text}`).join('\n')}` : ''].filter(Boolean).join('\n');
+}
+
 // 記事作成AIへ渡す「メディア全体の文脈」（事業情報・方向性・事業の強み）
 function mediaContextText(m) {
   if (!m) return '';
   const parts = [];
+  const profile = primary.profileText(regOf(m));
+  if (profile) parts.push(profile);
   if (m.existingAnalysis?.real) parts.push(`既存メディア: ${m.existingAnalysis.siteUrl}（${m.existingAnalysis.industry}）${m.existingAnalysis.siteSummary}`);
   if (m.businessInfo) parts.push(`業種: ${m.businessInfo.industry} / 商圏: ${m.businessInfo.area}`);
   if (m.intent) parts.push(intentText(m.intent));
@@ -805,7 +827,7 @@ function fixedThemesFor() {
 // 「今、作るべき記事テーマ」をAIが方向性・事業情報・事業ヒアリングから生成する（3.5）。
 // 検索ボリューム・競合は外部データ連携（チェックリストS11）が済むまでAIの推測値。
 async function generateThemes(m) {
-  const infos = businessPrimaryInfo(m);
+  const infos = primaryInfoFor(m);
   const system = `あなたはSEO戦略コンサルタントです。メディアの方向性（テーマ領域）と事業情報をもとに、「今、作るべき記事テーマ」を3個、優先度の高い順にJSONで提案してください。
 最優先のテーマ領域から最低2個を選び、事業ヒアリングで得た強み・実績が活かせるテーマを優先してください。
 フォーマット: {"themes":[{"title":"記事タイトル案","keyword":"想定キーワード","priority":"高|中|低","reasons":["作るべき理由"],"searchIntent":"想定検索ニーズ","competition":"競合状況の推測","volumeEstimate":"検索ボリュームの推測（大・中・小のいずれか＋一言）","usablePrimaryInfoIds":["使える一次情報のid"],"missingInfoHint":"記事をより独自にするために不足している情報"}]}
@@ -853,8 +875,9 @@ app.get('/api/themes', async (req, res) => {
     const m = ownedMedia(req, mediaId);
     if (m.topicClusters) {
       direction = { mediaState: m.mediaState, clusters: m.topicClusters, topCluster: topClusterOf(m.topicClusters) };
-      if (AI_ENABLED && (!m.themes || req.query.refresh)) {
+      if (AI_ENABLED && (!m.themes || m.themesStale || req.query.refresh)) {
         m.themes = await generateThemes(m);
+        m.themesStale = false;
       }
       if (m.themes) {
         themes = m.themes.themes;
@@ -872,10 +895,15 @@ app.post('/api/session', (req, res) => {
   const theme = (m?.themes?.themes || fixedThemesFor()).find((t) => t.id === themeId);
   if (!theme) return res.status(400).json({ error: 'invalid themeId' });
 
-  // テーマ固有の一次情報に、事業ヒアリングで得た強み・実績を加える（固定デモテーマの場合も引き継ぐ）
-  const availablePrimaryInfo = [
+  // このメディアに蓄積した一次情報を、この記事で使えるようにする。テーマに合うとAIが選んだものを先に並べる。
+  // （登録済みメディアと、AIが提案したテーマでは、保存されている情報だけを使う。
+  //   固定の見本テーマの「見本の施工実績」などは、実在の会社の記事に混ぜない。公開デモ版だけで使う）
+  const infos = primaryInfoFor(m);
+  const usable = theme.usablePrimaryInfoIds || [];
+  const ordered = [...infos].sort((a, b) => Number(usable.includes(b.id)) - Number(usable.includes(a.id)));
+  const availablePrimaryInfo = theme.estimated || m?.regId ? ordered : [
     ...theme.availablePrimaryInfo,
-    ...businessPrimaryInfo(m).filter((p) => !theme.availablePrimaryInfo.some((x) => x.id === p.id)),
+    ...ordered.filter((p) => !theme.availablePrimaryInfo.some((x) => x.id === p.id)),
   ];
 
   const sessionId = newId('sess');
@@ -883,6 +911,7 @@ app.post('/api/session', (req, res) => {
     id: sessionId,
     userId: req.user?.id || null,
     mediaId: m ? m.id : null,
+    regId: m ? m.regId || null : null, // ヒアリングの回答を、このメディアの一次情報として保存する
     theme,
     availablePrimaryInfo,
     mediaContext: mediaContextText(m),
@@ -918,18 +947,23 @@ app.post('/api/hearing/next', async (req, res) => {
   if (!s) return;
   const { answer } = req.body || {};
 
+  let saved = false;
   if (answer && s.hearing.lastQuestion) {
     s.hearing.history.push({ question: s.hearing.lastQuestion, answer });
+    // 回答は、このメディアの一次情報として残し、次の記事やリライトでも使う
+    if (s.userId && s.regId && !primary.isEmptyAnswer(answer)) {
+      saved = !!primary.addItem(s.userId, s.regId, { category: '現場の知見・ノウハウ', text: answer, question: s.hearing.lastQuestion, themeTitle: s.theme.title, source: 'hearing' });
+    }
     s.hearing.lastQuestion = null;
   }
 
   if (s.hearing.history.length >= s.hearing.maxQuestions) {
     s.hearing.done = true;
-    return res.json({ done: true, history: s.hearing.history });
+    return res.json({ done: true, history: s.hearing.history, saved });
   }
 
   const system = 'あなたは日本語のSEO・コンテンツ編集者です。企業独自の一次情報（実績・事例・現場の声）を引き出すための、短く具体的な質問を1つだけJSONで返してください。フォーマット: {"question": "質問文"}';
-  const user = `${ctxLine(s)}記事テーマ: ${s.theme.title}\n検索キーワード: ${s.theme.keyword}\n既に登録済みの一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\n不足していると推測される情報: ${s.theme.missingInfoHint}\nこれまでのヒアリング履歴: ${JSON.stringify(s.hearing.history)}\n\n上記を踏まえ、事業ヒアリングで既に聞いた内容は繰り返さず、まだ聞いていない、記事の独自性を高めるための質問を1つ生成してください。`;
+  const user = `${ctxLine(s)}記事テーマ: ${s.theme.title}\n検索キーワード: ${s.theme.keyword}\n既に登録済みの一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\n不足していると推測される情報: ${s.theme.missingInfoHint}\nこれまでのヒアリング履歴: ${JSON.stringify(s.hearing.history)}\n\n上記を踏まえ、登録済みの一次情報や、これまでの回答で分かることは聞かず、まだ分かっていない、記事の独自性を高めるための質問を1つ生成してください。`;
 
   const { data, mode } = await getStructured({
     system,
@@ -939,8 +973,15 @@ app.post('/api/hearing/next', async (req, res) => {
   });
 
   s.hearing.lastQuestion = data.question;
-  res.json({ done: false, question: data.question, questionNumber: s.hearing.history.length + 1, maxQuestions: s.hearing.maxQuestions, mode });
+  res.json({ done: false, question: data.question, questionNumber: s.hearing.history.length + 1, maxQuestions: s.hearing.maxQuestions, mode, saved });
 });
+
+// 構成・本文の共通の指示：事実を創作しない
+const FACT_RULES = `重要な制約:
+- 与えられた一次情報・ヒアリング回答にない、事例・お客様の声・実績・数値・固有名詞を、創作しないこと。
+- 「当社では」「現場では」といった、この会社の経験として書くのは、与えられた情報にあることだけにすること。
+- 制度・料金・統計など、確認が必要な事実は、断定せず、"【要確認】"で始まるcalloutで示すこと。
+- 「書いてはいけないこと・注意」が与えられた場合は、必ず守ること。`;
 
 // ---------------------------------------------------------------
 // 記事構成生成（3.10）
@@ -949,7 +990,8 @@ app.post('/api/outline', async (req, res) => {
   const s = getSession(req, res);
   if (!s) return;
 
-  const system = 'あなたは日本語のSEO編集者です。与えられた情報から、検索ユーザーの疑問に答えつつ、企業独自の一次情報を活かした記事構成をJSONで返してください。フォーマット: {"title":"","intro":"導入文","sections":[{"h2":"","h3s":["",""],"summary":"このセクションで書く内容の要約"}]}。sectionsは3〜4個。';
+  const system = `あなたは日本語のSEO編集者です。与えられた情報から、検索ユーザーの疑問に答えつつ、企業独自の一次情報を活かした記事構成をJSONで返してください。フォーマット: {"title":"","intro":"導入文","sections":[{"h2":"","h3s":["",""],"summary":"このセクションで書く内容の要約"}]}。sectionsは3〜4個。
+${FACT_RULES}`;
   const user = `${ctxLine(s)}記事テーマ: ${s.theme.title}\nキーワード: ${s.theme.keyword}\n検索意図: ${s.theme.searchIntent}\n一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\nヒアリングで得た情報: ${s.hearing.history.map((h) => `Q:${h.question} A:${h.answer}`).join(' / ') || 'なし'}`;
 
   const { data, mode } = await getStructured({
@@ -980,8 +1022,12 @@ app.post('/api/article', async (req, res) => {
   if (!s) return;
   if (!s.outline) return res.status(400).json({ error: 'outline not generated yet' });
 
+  // 引用は、実際の情報があるときだけ入れる（ないのに入れさせると、実在しない「現場の声」が作られる）
+  const answers = s.hearing.history.filter((h) => !primary.isEmptyAnswer(h.answer));
+  const hasFacts = s.availablePrimaryInfo.length > 0 || answers.length > 0;
   const system = `あなたは日本語のSEO編集者兼デザイナーです。以下のブロック形式のJSONで、独自性の高い記事本文を生成してください。
-一般論だけで終わらせず、与えられた「一次情報」「ヒアリング回答」を必ず具体的に本文・引用に反映してください。
+一般論だけで終わらせず、与えられた「一次情報」「ヒアリング回答」のうち、記事テーマに関係するものを、具体的に本文に反映してください。
+${FACT_RULES}
 フォーマット: {"title":"","blocks":[ブロックの配列]}
 ブロックのtype一覧:
  - {"type":"image","role":"hero","alt":"アイキャッチ画像の説明"}
@@ -994,7 +1040,8 @@ app.post('/api/article', async (req, res) => {
  - {"type":"callout","text":"注意点や補足の強調表示"}
  - {"type":"image","role":"inline","alt":"補足図解の説明"}
  - {"type":"cta","text":"相談を促す一言","buttonLabel":"無料相談する"}
-必ずhero画像を1つ、H2ごとに本文paragraphを1つ以上、quoteを最低1つ、listまたはtableを最低1つ、calloutを1つ、末尾にctaを1つ含めてください。`;
+必ずhero画像を1つ、H2ごとに本文paragraphを1つ以上、listまたはtableを最低1つ、calloutを1つ、末尾にctaを1つ含めてください。
+${hasFacts ? 'quoteは、一次情報かヒアリング回答の内容をそのまま活かせる場合にだけ入れてください（言い換えて、内容を足さないこと）。' : '一次情報がないため、quoteは入れないでください。'}`;
   const user = `${ctxLine(s)}記事構成: ${JSON.stringify(s.outline)}\n一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\nヒアリング回答: ${s.hearing.history.map((h) => `Q:${h.question} A:${h.answer}`).join(' / ') || 'なし'}`;
 
   const { data, mode } = await getStructured({
@@ -1264,7 +1311,16 @@ app.post('/api/rewrite', async (req, res) => {
 });
 
 // 投稿済み記事のリライト支援（記事の取り込み・リライト候補・リライト案・効果測定）
-rewrite.install(app, { ownedMedia, loadWp, loadGsc, applyRegisteredSite, getStructured, AI_ENABLED, sessions, newId });
+rewrite.install(app, { ownedMedia, loadWp, loadGsc, applyRegisteredSite, getStructured, AI_ENABLED, sessions, newId, intentText });
+
+// 会社情報・一次情報の登録と編集
+primary.install(app, { onChange: refreshThemes });
+
+// 会社情報や一次情報を手で変えたメディアは、記事テーマの提案を、次に開いたときに作り直す。
+// （いま表示中のテーマは残す。消すと、画面のテーマを選べなくなるため。ヒアリングの回答では作り直さない）
+function refreshThemes(userId, regId) {
+  for (const m of mediaProfiles.values()) if (m.userId === userId && m.regId === regId) m.themesStale = true;
+}
 
 app.listen(PORT, () => {
   console.log(`メディアコンパス極プロトタイプ起動: http://localhost:${PORT}`);

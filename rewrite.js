@@ -6,6 +6,7 @@
 const accounts = require('./accounts');
 const gsc = require('./gsc');
 const wordpress = require('./wordpress');
+const primary = require('./primary');
 
 const TITLE_PREFIX = '【リライト案】';
 
@@ -80,10 +81,13 @@ const REWRITE_SYSTEM = `あなたは日本語のSEO編集者です。公開済�
 - 検索意図に合っていない部分、内容が薄い部分、古い可能性がある部分を、改善・追加する。
 - 検索クエリを見て、読者が知りたいことに答える構成に直し、タイトルと見出しも見直す。
 - 数値・制度・日付・固有名詞など、事実の確認が必要なものを、断定して書き換えない。新しい事実を、創作しない。確認が必要な点は、"【要確認】"で始まるcalloutブロックで、人が確認する点として示す。
+- 「メディアの方向性」「今後の方針」が与えられた場合は、それに沿ってリライトする。この記事がどのテーマ領域に当たるかを判断し、その区分（継続・縮小・新規）と、既存記事の扱いの案を踏まえる。「縮小」の領域の記事は、大きく書き足さない。ただし、この記事に流入しているクエリへの答えは、残す。
+- 「会社・サービスの情報」「登録されている一次情報」は、利用者が登録した事実。この記事に関係するものは活かし、関係しないものは使わない。元の記事にも一次情報にもない、事例・お客様の声・実績を、作らない。
+- 「書いてはいけないこと・注意」が与えられた場合は、必ず守る。
 - 全文を、リライトした記事として出力する（元の記事の、残す部分も含める）。
 
 JSONのみで返してください。フォーマット:
-{"diagnosis":"この記事の何が問題か（2〜4文）","changes":[{"area":"対象の箇所（見出しなど）","issue":"問題点","action":"どう直したか"}],"titleSuggestion":"改善したタイトル案","metaDescription":"検索結果に出す説明文案（120字程度）","article":{"title":"リライト後のタイトル","blocks":[ブロックの配列]}}
+{"diagnosis":"この記事の何が問題か（2〜4文）","alignment":"この記事をどのテーマ領域とみなし、方向性・方針・一次情報をどう反映したか（1〜2文。どれも与えられていなければ空文字）","changes":[{"area":"対象の箇所（見出しなど）","issue":"問題点","action":"どう直したか"}],"titleSuggestion":"改善したタイトル案","metaDescription":"検索結果に出す説明文案（120字程度）","article":{"title":"リライト後のタイトル","blocks":[ブロックの配列]}}
 changesは3〜6件。
 ${BLOCK_SPEC}
 必ずhero画像を1つ、H2ごとに本文paragraphを1つ以上、listまたはtableを最低1つ、末尾にctaを1つ含めてください。`;
@@ -93,10 +97,27 @@ function sanitizeBlocks(blocks) {
   return (Array.isArray(blocks) ? blocks : []).filter((b) => b && ok.has(b.type));
 }
 
+// このメディアに保存されている「方向性・今後の方針・会社情報・一次情報」を、リライトの材料にする
+function mediaMaterial(reg, intentText) {
+  const parts = [];
+  const a = reg.analysis;
+  if (a?.real && a.siteSummary) parts.push(`メディアの概要: ${a.siteSummary}`);
+  if (reg.intent) parts.push(intentText(reg.intent));
+  const clusters = reg.direction?.clusters || [];
+  if (clusters.length) {
+    parts.push(`メディアの方向性（テーマ領域）:\n${clusters.map((c) => `- ${c.name}（優先度${c.priority}・${c.change || '継続'}）${c.existingAdvice ? ` 既存記事の扱い: ${c.existingAdvice}` : ''}`).join('\n')}`);
+  }
+  const profile = primary.profileText(reg);
+  if (profile) parts.push(profile);
+  const items = primary.promptItems(reg);
+  if (items.length) parts.push(`登録されている一次情報:\n${items.map((p) => `- ${p.label}: ${p.text}`).join('\n')}`);
+  return { text: parts.join('\n'), used: { areas: clusters.length, intent: !!reg.intent, profile: !!profile, primary: items.length } };
+}
+
 const round1 = (n) => (n == null ? null : Math.round(n * 10) / 10);
 
 function install(app, ctx) {
-  const { ownedMedia, loadWp, loadGsc, applyRegisteredSite, getStructured, AI_ENABLED, sessions, newId } = ctx;
+  const { ownedMedia, loadWp, loadGsc, applyRegisteredSite, getStructured, AI_ENABLED, sessions, newId, intentText } = ctx;
 
   const guard = (req, res) => {
     if (!accounts.ENABLED) { res.status(404).json({ error: 'accounts_disabled' }); return null; }
@@ -199,8 +220,10 @@ function install(app, ctx) {
       let queries = [];
       if (g) { try { queries = await gsc.fetchPageQueries(g, article.cur?.page || article.url); } catch { /* クエリが取れなくても、リライトはできる */ } }
       const metricsText = (x) => (x ? `表示${x.impressions}回／クリック${x.clicks}回／クリック率${x.ctr}%／平均順位${x.position}位` : '（データなし）');
+      const material = mediaMaterial(reg, intentText);
       const user = [
         `メディア：${reg.name}（${reg.siteUrl}）`,
+        material.text,
         `記事のタイトル：${content.title}`,
         `記事のURL：${article.url}`,
         `最終更新：${article.modified || '不明'}`,
@@ -226,6 +249,8 @@ function install(app, ctx) {
         status: '対応中',
         proposal: {
           diagnosis: String(data.diagnosis || ''),
+          alignment: String(data.alignment || ''),
+          used: material.used, // AIに渡した材料（画面に表示する）
           changes: (Array.isArray(data.changes) ? data.changes : []).slice(0, 10).map((c) => ({ area: String(c.area || ''), issue: String(c.issue || ''), action: String(c.action || '') })),
           titleSuggestion: String(data.titleSuggestion || ''),
           metaDescription: String(data.metaDescription || ''),

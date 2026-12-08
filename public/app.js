@@ -239,6 +239,7 @@ function shell(innerHtml, { active = true } = {}) {
       <div class="nav">
         <span class="${['mediaState', 'mediaChoice'].includes(state.screen) ? 'on' : ''}" data-nav="dashboard">ホーム</span>
         <span class="${state.screen === 'direction' ? 'on' : ''}" data-nav="direction">メディアの方向性</span>
+        ${state.accountsEnabled ? `<span class="${state.screen === 'infoLibrary' ? 'on' : ''}" data-nav="library">一次情報</span>` : ''}
         ${state.accountsEnabled
           ? `<span class="${['measures', 'auth', 'articles', 'articlesPick', 'rewriteResult'].includes(state.screen) ? 'on' : ''}" data-nav="measures">施策管理</span>`
           : `<span class="${state.screen === 'monitoring' ? 'on' : ''}" data-nav="monitoring">記事一覧・監視</span>`}
@@ -246,7 +247,7 @@ function shell(innerHtml, { active = true } = {}) {
       </div>`;
   app.innerHTML = `
     <div class="appbar">
-      <span class="brand">メディアコンパス極<span class="ver">v1.02</span></span>
+      <span class="brand">メディアコンパス極<span class="ver">v1.03</span></span>
       ${navHtml}
       ${state.user ? `<span class="acct">👤 ${esc(state.user.username)} <a href="#" data-logout>ログアウト</a></span>` : ''}
       <span class="mode-badge ${state.aiEnabled ? 'ai' : 'sim'}"><span class="dot"></span>${state.aiEnabled ? 'AI連携中（ChatGPT）' : 'シミュレーションモード'}</span>
@@ -266,6 +267,7 @@ function shell(innerHtml, { active = true } = {}) {
       if (elm.dataset.nav === 'direction') renderDirectionSummary();
       if (elm.dataset.nav === 'settings') renderSettings();
       if (elm.dataset.nav === 'measures') (state.user ? renderMeasures() : renderAuth());
+      if (elm.dataset.nav === 'library') (state.user ? renderInfoLibrary() : renderAuth());
     });
   });
 }
@@ -438,7 +440,7 @@ function drawMediaList() {
       <div class="btn-row">
         <button class="btn navy small" data-act="use">このメディアを分析する →</button>
         ${m.id === mediaDeletingId
-          ? '<span style="font-size:12.5px;color:var(--danger);align-self:center;">このメディアの登録を削除します（WordPressの接続情報も消えます）。</span><button class="btn danger-outline small" data-act="delete-yes">削除する</button><button class="btn ghost small" data-act="delete-no">やめる</button>'
+          ? '<span style="font-size:12.5px;color:var(--danger);align-self:center;">このメディアの登録を削除します（WordPressの接続情報と、一次情報も消えます）。</span><button class="btn danger-outline small" data-act="delete-yes">削除する</button><button class="btn ghost small" data-act="delete-no">やめる</button>'
           : '<button class="btn ghost small" data-act="edit">編集</button><button class="btn ghost small" data-act="delete">削除</button>'}
       </div>
     </div>`;
@@ -533,6 +535,171 @@ async function pickMediaState(mediaState) {
 }
 
 // ---------------------------------------------------------------
+// 一次情報：会社・サービスの情報と、蓄積した実績・事例・知見（登録済みメディアごと）
+// ---------------------------------------------------------------
+const PROFILE_FORM = [
+  ['company', '会社名・屋号', '例：株式会社◯◯', 1],
+  ['business', '事業内容', '例：中小企業向けのSEO支援とメディア運営', 2],
+  ['services', '商品・サービス', '例：SEOツール、記事制作の代行、コンサルティング', 2],
+  ['customers', '主なお客様', '例：自社サイトを運営する中小企業の担当者', 2],
+  ['strengths', '強み・実績', '例：支援実績◯社。順位低下の原因調査が得意', 3],
+  ['avoid', '書いてはいけないこと・注意', '例：お客様の社名は出さない。料金は書かない', 2],
+];
+const areaStyle = 'width:100%;font-family:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;box-sizing:border-box;';
+
+function profileFieldsHtml(profile) {
+  return PROFILE_FORM.map(([key, label, ph, rows]) => `
+    <label style="display:block;font-size:12.5px;font-weight:700;color:var(--sub);margin:8px 0 3px;">${label}</label>
+    <textarea data-profile="${key}" rows="${rows}" maxlength="1000" placeholder="${ph}" style="${areaStyle}">${esc(profile[key] || '')}</textarea>`).join('');
+}
+function readProfileForm() {
+  const out = {};
+  app.querySelectorAll('[data-profile]').forEach((el) => { out[el.dataset.profile] = el.value.trim(); });
+  return out;
+}
+async function saveProfile(regId, profile) {
+  await mediaApi('PUT', `/api/registered-media/${regId}/profile`, { profile });
+}
+
+let libraryCtx = { regList: [], data: null };
+let libraryEditing = null;
+let libraryDeleting = null;
+
+async function renderInfoLibrary() {
+  state.screen = 'infoLibrary';
+  shell(`<div class="wrap"><div class="loading-box"><div class="spinner"></div>一次情報を読み込んでいます…</div></div>`, { active: false });
+  libraryEditing = null;
+  libraryDeleting = null;
+  libraryCtx = { regList: [], data: null };
+  try {
+    ({ media: libraryCtx.regList } = await mediaApi('GET', '/api/registered-media'));
+    const cur = libraryCtx.regList.find((x) => x.id === (state.registeredMedia && state.registeredMedia.id)) || libraryCtx.regList[0];
+    if (cur) {
+      if (!state.registeredMedia || state.registeredMedia.id !== cur.id) await ensureWorkspace(cur);
+      libraryCtx.data = await mediaApi('GET', `/api/registered-media/${cur.id}/primary`);
+    }
+  } catch (e) { if (!e.authExpired) showFatalError(e); return; }
+  drawInfoLibrary();
+  pushHistory();
+}
+
+function drawInfoLibrary() {
+  const { regList, data } = libraryCtx;
+  const reg = state.registeredMedia;
+  if (!data || !reg) {
+    shell(`<div class="wrap"><div class="screen-head"><div class="eyebrow">一次情報</div><h1>会社の情報と一次情報</h1></div>
+      <div class="missing-box"><div class="h">登録済みのメディアがありません</div>「ホーム」から「既存メディアを分析する」を選んで、メディアを登録してください。</div></div>`, { active: false });
+    return;
+  }
+  const options = (cur) => data.categories.map((c) => `<option value="${c}" ${c === cur ? 'selected' : ''}>${c}</option>`).join('');
+  const selStyle = 'font-family:inherit;font-size:13px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;';
+  const items = data.items.map((x) => {
+    if (x.id === libraryEditing) {
+      return `<div class="card" data-item="${x.id}">
+        <select class="pi-edit-cat" style="${selStyle}">${options(x.category)}</select>
+        <textarea class="pi-edit-text" rows="3" maxlength="1500" style="${areaStyle}margin-top:6px;">${esc(x.text)}</textarea>
+        <div class="btn-row"><button class="btn navy small" data-act="save">保存</button><button class="btn ghost small" data-act="cancel">キャンセル</button></div>
+      </div>`;
+    }
+    return `<div class="card" data-item="${x.id}">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <span class="pill blue">${esc(x.category)}</span>
+        <span class="pill ${x.source === 'hearing' ? 'ok' : 'grey'}">${x.source === 'hearing' ? 'ヒアリングで回答' : '手で登録'}</span>
+        <span style="font-size:11px;color:var(--sub);">${new Date(x.createdAt).toLocaleDateString('ja-JP')}</span>
+      </div>
+      ${x.question ? `<div style="font-size:12px;color:var(--sub);margin-top:6px;">Q：${esc(x.question)}${x.themeTitle ? `（記事「${esc(x.themeTitle)}」で回答）` : ''}</div>` : ''}
+      <div style="font-size:13.5px;margin-top:4px;white-space:pre-wrap;">${esc(x.text)}</div>
+      <div class="btn-row">${x.id === libraryDeleting
+        ? '<span style="font-size:12.5px;color:var(--danger);align-self:center;">この情報を削除します。</span><button class="btn danger-outline small" data-act="delete-yes">削除する</button><button class="btn ghost small" data-act="delete-no">やめる</button>'
+        : '<button class="btn ghost small" data-act="edit">編集</button><button class="btn ghost small" data-act="delete">削除</button>'}</div>
+    </div>`;
+  }).join('');
+  const filled = PROFILE_FORM.filter(([k]) => data.profile[k]).length;
+
+  shell(`
+    <div class="wrap">
+      <div class="screen-head">
+        <div class="eyebrow">一次情報</div>
+        <h1>会社の情報と一次情報</h1>
+        <p>ここに保存した内容は、方向性の設計、記事テーマの提案、記事の作成、リライトで、AIに渡して使います。記事に載せてはいけない情報は、登録しないでください。</p>
+      </div>
+      <div class="card">
+        <label for="pi-media" style="display:block;font-size:12.5px;font-weight:700;color:var(--sub);margin-bottom:4px;">対象のメディア</label>
+        <select id="pi-media" style="${selStyle}max-width:100%;">${regList.map((m) => `<option value="${esc(m.id)}" ${m.id === reg.id ? 'selected' : ''}>${esc(m.name)}（${esc(m.siteUrl)}）</option>`).join('')}</select>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 4px;">会社・サービスの情報 <span class="pill ${filled ? 'ok' : 'grey'}">${filled}／${PROFILE_FORM.length}項目</span></h3>
+        ${profileFieldsHtml(data.profile)}
+        <div class="btn-row"><button class="btn navy small" id="pi-save-profile">会社の情報を保存</button></div>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 6px;">一次情報を追加する</h3>
+        <p style="font-size:12px;color:var(--sub);margin:0 0 8px;">実績、事例、お客様からの相談、現場で分かったことなど。1件に1つの内容を書くと、AIが使いやすくなります。</p>
+        <select id="pi-new-cat" style="${selStyle}">${options(data.categories[0])}</select>
+        <textarea id="pi-new-text" rows="3" maxlength="1500" placeholder="例：順位低下の相談では、原因が検索意図のずれであることが多い" style="${areaStyle}margin-top:6px;"></textarea>
+        <div id="pi-error" style="color:var(--danger);font-size:12.5px;margin-top:4px;"></div>
+        <div class="btn-row"><button class="btn navy small" id="pi-add">追加する</button></div>
+      </div>
+      <h3 style="margin:18px 0 8px;">蓄積した一次情報（${data.items.length}件）</h3>
+      ${items || '<div class="card" style="color:var(--sub);font-size:13px;">まだありません。上で追加するか、記事を作るときのAIの質問に答えると、ここに残ります。</div>'}
+    </div>
+  `, { active: false });
+
+  const reload = async (message) => {
+    libraryCtx.data = await mediaApi('GET', `/api/registered-media/${reg.id}/primary`);
+    drawInfoLibrary();
+    if (message) toast(message);
+  };
+  const run = async (fn) => { try { await fn(); } catch (e) { if (!e.authExpired) toast(e.message); } };
+  // 入力途中の会社情報は、一次情報の追加・編集で画面を描き直しても、消えないようにする
+  const keepProfile = () => { libraryCtx.data.profile = readProfileForm(); };
+
+  document.getElementById('pi-media').addEventListener('change', (e) => {
+    state.registeredMedia = regList.find((m) => m.id === e.target.value) || reg;
+    state.mediaId = null;
+    ensureWorkspace(state.registeredMedia).then(renderInfoLibrary).catch((err) => { if (!err.authExpired) showFatalError(err); });
+  });
+  document.getElementById('pi-save-profile').addEventListener('click', () => run(async () => {
+    await saveProfile(reg.id, readProfileForm());
+    await reload('会社の情報を保存しました');
+  }));
+  document.getElementById('pi-add').addEventListener('click', () => run(async () => {
+    const text = document.getElementById('pi-new-text').value.trim();
+    if (!text) { document.getElementById('pi-error').textContent = '内容を入力してください'; return; }
+    await saveProfile(reg.id, readProfileForm());
+    await mediaApi('POST', `/api/registered-media/${reg.id}/primary`, { category: document.getElementById('pi-new-cat').value, text });
+    await reload('一次情報を追加しました');
+  }));
+  app.querySelectorAll('[data-item]').forEach((card) => {
+    const id = card.dataset.item;
+    card.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => run(async () => {
+      const act = b.dataset.act;
+      keepProfile();
+      if (act === 'edit') { libraryEditing = id; libraryDeleting = null; drawInfoLibrary(); }
+      else if (act === 'delete') { libraryDeleting = id; libraryEditing = null; drawInfoLibrary(); }
+      else if (act === 'cancel' || act === 'delete-no') { libraryEditing = null; libraryDeleting = null; drawInfoLibrary(); }
+      else if (act === 'save') {
+        await mediaApi('PUT', `/api/registered-media/${reg.id}/primary/${id}`, { category: card.querySelector('.pi-edit-cat').value, text: card.querySelector('.pi-edit-text').value });
+        const profile = libraryCtx.data.profile;
+        libraryEditing = null;
+        libraryCtx.data = await mediaApi('GET', `/api/registered-media/${reg.id}/primary`);
+        libraryCtx.data.profile = profile;
+        drawInfoLibrary();
+        toast('保存しました');
+      } else if (act === 'delete-yes') {
+        await mediaApi('DELETE', `/api/registered-media/${reg.id}/primary/${id}`);
+        const profile = libraryCtx.data.profile;
+        libraryDeleting = null;
+        libraryCtx.data = await mediaApi('GET', `/api/registered-media/${reg.id}/primary`);
+        libraryCtx.data.profile = profile;
+        drawInfoLibrary();
+        toast('削除しました');
+      }
+    })));
+  });
+}
+
+// ---------------------------------------------------------------
 // STEP 0-2a: メディア理解（既存メディアの場合）【新設・v2】
 // ---------------------------------------------------------------
 function renderExistingUnderstand() {
@@ -551,6 +718,7 @@ function renderExistingUnderstand() {
         </div>
         <div style="font-size:11px;color:var(--sub);margin:6px 0 12px;">未定：既存記事一覧の取得手段（GSC連携／簡易クロール／手動アップロード／CMS連携のいずれを主手段とするか）</div>
         ${reg ? '<div style="font-size:11.5px;margin:0 0 8px;"><a href="#" id="reselect-media">メディアを選び直す／登録内容を変える</a></div>' : ''}
+        ${reg ? '<div id="profile-slot"></div>' : ''}
         <div class="btn-row">
           <button class="btn navy" id="go-analyze-gsc">GSCと連携して分析する →</button>
           <button class="btn outline" id="go-analyze-nogsc">GSCと連携しないで分析する →</button>
@@ -560,13 +728,37 @@ function renderExistingUnderstand() {
   `, { active: false, nav: false });
   const reselect = document.getElementById('reselect-media');
   if (reselect) reselect.addEventListener('click', (e) => { e.preventDefault(); renderMediaChoice(); });
+
+  // 会社・サービスの情報（任意）。分析を始めるときに保存する
+  let loadedProfile = null;
+  const slot = document.getElementById('profile-slot');
+  if (slot && reg) {
+    mediaApi('GET', `/api/registered-media/${reg.id}/primary`).then((d) => {
+      if (!slot.isConnected) return;
+      loadedProfile = JSON.stringify(d.profile);
+      const has = Object.values(d.profile).some(Boolean);
+      slot.innerHTML = `<details ${has ? '' : 'open'} style="margin:4px 0 12px;border:1px solid var(--line);border-radius:10px;padding:10px 12px;">
+        <summary style="cursor:pointer;font-weight:700;font-size:13px;">会社・サービスの情報（任意）${has ? ' <span class="pill ok">入力済み</span>' : ''}</summary>
+        <div style="font-size:11.5px;color:var(--sub);margin-top:6px;">入力すると、分析・提案・記事が、御社の内容に近づきます。あとから「一次情報」メニューでも変えられます。</div>
+        ${profileFieldsHtml(d.profile)}
+      </details>`;
+    }).catch(() => { /* 読み込めなくても、分析は始められる */ });
+  }
+  const keepProfileInput = async () => {
+    if (!reg || loadedProfile === null) return;
+    const profile = readProfileForm();
+    if (!Object.values(profile).some(Boolean) && loadedProfile === '{}') return;
+    try { await saveProfile(reg.id, profile); } catch (e) { if (!e.authExpired) toast('会社の情報を保存できませんでした'); }
+  };
   document.getElementById('go-analyze-gsc').addEventListener('click', async () => {
+    await keepProfileInput();
     state.siteUrlInput = (document.getElementById('site-url').value || '').trim() || 'https://example.co.jp';
     state.gscContext = 'analyze';
     state.gscReconnect = false;
     renderGscConnect(); // 連携済みのアカウントがあれば、「連携済みアカウント」の画面になる
   });
-  document.getElementById('go-analyze-nogsc').addEventListener('click', () => {
+  document.getElementById('go-analyze-nogsc').addEventListener('click', async () => {
+    await keepProfileInput();
     state.siteUrlInput = (document.getElementById('site-url').value || '').trim() || 'https://example.co.jp';
     state.gscConnected = false;
     state.gscDemo = false;
@@ -1851,9 +2043,13 @@ function renderThemeDetail() {
 // ---------------------------------------------------------------
 function renderPrimaryInfo() {
   state.screen = 'primaryInfo';
-  const infoHtml = state.availablePrimaryInfo.map((p) => `
+  const shown = state.availablePrimaryInfo.slice(0, 8);
+  const rest = state.availablePrimaryInfo.length - shown.length;
+  const infoHtml = (shown.map((p) => `
     <div class="info-box"><div class="h">${esc(p.label)}</div>${esc(p.text)}</div>
-  `).join('') || '<div class="info-box">登録済みの一次情報はまだありません。</div>';
+  `).join('') || '<div class="info-box">登録済みの一次情報はまだありません。次のAIの質問に答えると、ここに蓄積されます。</div>')
+    + (rest > 0 ? `<div style="font-size:12px;color:var(--sub);">ほか${rest}件も、この記事の作成に使います。</div>` : '')
+    + (state.accountsEnabled ? '<div style="font-size:11.5px;color:var(--sub);margin-top:8px;">追加・修正は、上のメニューの「一次情報」で行えます（変更は、次に作る記事から反映します）。</div>' : '');
 
   shell(`
     <div class="wrap">
@@ -1898,11 +2094,12 @@ function renderHearing() {
       <div class="screen-head">
         <div class="eyebrow">STEP 4 ・ AIヒアリング</div>
         <h1>AIが不足している情報を質問します</h1>
-        <p>現場目線での見解や実例を教えてください。最大${state.hearing.maxQuestions}問で終了します。</p>
+        <p>現場目線での見解や実例を教えてください。最大${state.hearing.maxQuestions}問で終了します。${state.accountsEnabled && state.registeredMedia ? '回答は、このメディアの一次情報として保存し、次の記事でも使います。記事に載せてはいけないことは、書かないでください。' : ''}</p>
       </div>
       <div class="chat-panel">
         <div class="qcounter">${state.hearing.done ? 'ヒアリング完了' : `質問 ${state.hearing.questionNumber} / ${state.hearing.maxQuestions}`}</div>
         <div class="chat-log" id="chat-log">${log}${currentQ}${thinking}</div>
+        ${state.hearing.savedCount ? `<div style="font-size:11.5px;color:var(--ok);margin:4px 0 8px;">✓ 回答${state.hearing.savedCount}件を「一次情報」に保存しました</div>` : ''}
         ${state.hearing.done ? `
           <div class="btn-row"><button class="btn navy" id="go-outline">記事構成を生成する →</button></div>
         ` : `
@@ -1954,6 +2151,7 @@ async function submitAnswer() {
   renderHearing();
   try {
     const r = await api('/api/hearing/next', { body: { sessionId: state.sessionId, answer } });
+    if (r.saved) state.hearing.savedCount = (state.hearing.savedCount || 0) + 1;
     state.hearing.loading = false;
     if (r.done) {
       state.hearing.done = true;
@@ -2937,7 +3135,7 @@ function drawArticles() {
     const id = Number(card.dataset.article);
     const art = all.find((a) => a.id === id);
     card.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => {
-      if (b.dataset.act === 'rewrite') startRewrite(art);
+      if (b.dataset.act === 'rewrite') startRewrite(art, { force: !!d.rewrites[id] && d.rewrites[id].status !== '完了' });
       else if (b.dataset.act === 'view') showMeasureById(d.rewrites[id].measureId);
     }));
   });
@@ -3004,6 +3202,9 @@ function renderRewriteResult(m) {
         <ul class="reason-list">${(m.reasons || []).map((r) => `<li>${esc(r)}</li>`).join('') || '<li>定期的な見直し</li>'}</ul>
         <h3 style="margin:14px 0 6px;">AIの診断</h3>
         <div class="info-box">${esc(p.diagnosis)}</div>
+        <h3 style="margin:14px 0 6px;">方向性・方針・一次情報の反映</h3>
+        ${p.used ? `<div class="info-box"><div class="h">AIに渡した材料</div>方向性のテーマ領域 ${p.used.areas}件 ／ 今後の方針 ${p.used.intent ? 'あり' : 'なし'} ／ 会社の情報 ${p.used.profile ? 'あり' : 'なし'} ／ 一次情報 ${p.used.primary}件${p.alignment ? `<div style="margin-top:6px;">${esc(p.alignment)}</div>` : ''}</div>`
+          : '<div style="font-size:12.5px;color:var(--sub);">このリライト案は、方向性や一次情報を渡す前の仕組みで作ったものです。「リライト案を作り直す」を押すと、反映した案になります。</div>'}
         <h3 style="margin:14px 0 6px;">直すポイント</h3>
         ${changes || '<div style="font-size:12.5px;color:var(--sub);">（なし）</div>'}
         <h3 style="margin:14px 0 6px;">タイトル案・説明文案</h3>
@@ -3349,6 +3550,7 @@ const SCREEN_RENDERERS = {
   understandNewForm: renderNewBusinessForm,
   understandNewHearing: renderNewHearing,
   directionConfirm: renderDirectionConfirm,
+  infoLibrary: renderInfoLibrary,
   directionIntent: renderDirectionIntent,
   direction: renderDirectionSummary,
   dashboard: renderDashboard,
