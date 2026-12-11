@@ -322,7 +322,7 @@ async function saveDraftXmlRpc(cfg, { title, html, featuredMedia, existingId }) 
 // ---------------------------------------------------------------
 // 投稿済みの記事の取得（リライトの対象を探すため）。読み取りのみで、WordPress側は何も変更しない。
 // ---------------------------------------------------------------
-const MAX_POSTS = 500;
+const MAX_POSTS = 5000;
 
 // XML-RPCの日付（例：20161001T10:00:00。GMT）を、ISO形式にする
 function xmlDate(v) {
@@ -330,45 +330,88 @@ function xmlDate(v) {
   return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z` : (v ? String(v) : null);
 }
 
-// 公開済みの記事の一覧（更新が新しい順）：{ id, title, url, date, modified }
-async function listPublishedPosts(cfg, { max = MAX_POSTS } = {}) {
-  const out = [];
-  if (cfg.method === 'xmlrpc') {
-    const per = 100;
-    for (let offset = 0; offset < max; offset += per) {
-      const rows = await xmlrpc(cfg, 'wp.getPosts', [cfg.blogId, cfg.username, cfg.password,
-        { post_type: 'post', post_status: 'publish', number: per, offset, orderby: 'post_modified', order: 'DESC' },
-        ['post_id', 'post_title', 'post_date_gmt', 'post_modified_gmt', 'link']]);
-      if (!Array.isArray(rows) || !rows.length) break;
-      for (const r of rows) out.push({ id: Number(r.post_id), title: String(r.post_title || ''), url: r.link, date: xmlDate(r.post_date_gmt), modified: xmlDate(r.post_modified_gmt) });
-      if (rows.length < per) break;
-    }
-  } else {
-    const per = 100;
-    for (let page = 1; out.length < max; page++) {
-      let rows;
-      try {
-        rows = await request(cfg, `/wp/v2/posts?status=publish&per_page=${per}&page=${page}&orderby=modified&order=desc&_fields=id,title,link,date_gmt,modified_gmt`);
-      } catch (e) {
-        if (e.status === 400 && page > 1) break; // ページ範囲外
-        throw e;
-      }
-      if (!Array.isArray(rows) || !rows.length) break;
-      for (const r of rows) out.push({ id: r.id, title: String(r.title?.rendered || '').replace(/<[^>]*>/g, ''), url: r.link, date: r.date_gmt ? `${r.date_gmt}Z` : null, modified: r.modified_gmt ? `${r.modified_gmt}Z` : null });
-      if (rows.length < per) break;
-    }
+// REST APIの題名は、HTMLの形（&#8211; など）で返るため、普通の文字に直す
+const plainText = (html) => cheerio.load(`<div id="t">${String(html || '')}</div>`)('#t').text();
+
+const restRow = (r) => ({ id: r.id, title: plainText(r.title?.rendered), url: r.link, date: r.date_gmt ? `${r.date_gmt}Z` : null, modified: r.modified_gmt ? `${r.modified_gmt}Z` : null });
+
+// ログインなしで読める公開APIを呼ぶ（認証情報は送らない）。パーマリンクが「基本」のサイトは、URLの形を変えて試す
+async function publicRequest(cfg, route) {
+  try {
+    return await request({ siteUrl: cfg.siteUrl, plain: false }, route, { noAuth: true, timeoutMs: 60000 });
+  } catch (e) {
+    if (e.status !== 404 && !/REST API/.test(e.message)) throw e;
+    return request({ siteUrl: cfg.siteUrl, plain: true }, route, { noAuth: true, timeoutMs: 60000 });
   }
-  return out.slice(0, max);
+}
+
+// REST APIで、公開済みの記事を、最後のページまで読む
+async function listByRest(get, max) {
+  const out = [];
+  const per = 100;
+  for (let page = 1; out.length < max; page++) {
+    let rows;
+    try {
+      rows = await get(`/wp/v2/posts?status=publish&per_page=${per}&page=${page}&orderby=modified&order=desc&_fields=id,title,link,date_gmt,modified_gmt`);
+    } catch (e) {
+      if (e.status === 400 && page > 1) break; // ページ範囲外
+      throw e;
+    }
+    if (!Array.isArray(rows) || !rows.length) break;
+    out.push(...rows.map(restRow));
+    if (rows.length < per) break;
+  }
+  return out;
+}
+
+// XML-RPCの一覧は、接続ユーザーが「編集できる記事」だけが返る（投稿者権限では、自分の記事だけ）
+async function listByXmlRpc(cfg, max) {
+  const out = [];
+  const per = 100;
+  let empty = 0;
+  for (let offset = 0; offset < max && empty < 3; offset += per) {
+    const rows = await xmlrpc(cfg, 'wp.getPosts', [cfg.blogId, cfg.username, cfg.password,
+      { post_type: 'post', post_status: 'publish', number: per, offset, orderby: 'post_modified', order: 'DESC' },
+      ['post_id', 'post_title', 'post_date_gmt', 'post_modified_gmt', 'link']]);
+    // 権限で絞られると、途中のページが100件未満や0件になることがあるため、続けて空のときだけ終える
+    if (!Array.isArray(rows) || !rows.length) { empty++; continue; }
+    empty = 0;
+    for (const r of rows) out.push({ id: Number(r.post_id), title: String(r.post_title || ''), url: r.link, date: xmlDate(r.post_date_gmt), modified: xmlDate(r.post_modified_gmt) });
+  }
+  return out;
+}
+
+// 公開済みの記事の一覧（更新が新しい順）：{ id, title, url, date, modified }
+// XML-RPCで接続するサイトでも、まず公開API（ログインなし）で全件を読む。使えないサイトだけ、XML-RPCで読む。
+// 後者の場合は、戻り値の limited が true（編集できる記事だけの可能性がある）。
+async function listPublishedPosts(cfg, { max = MAX_POSTS } = {}) {
+  if (cfg.method !== 'xmlrpc') return (await listByRest((route) => request(cfg, route), max)).slice(0, max);
+  try {
+    const all = await listByRest((route) => publicRequest(cfg, route), max);
+    if (all.length) return all.slice(0, max);
+  } catch (e) {
+    console.warn('[公開APIで記事一覧を取得できないため、XML-RPCで取得します]', e.message);
+  }
+  const out = (await listByXmlRpc(cfg, max)).slice(0, max);
+  out.limited = true;
+  return out;
 }
 
 // 記事1本の、現在のタイトルと本文（HTML）
 async function getPostContent(cfg, id) {
   if (cfg.method === 'xmlrpc') {
+    // 他の人が書いた記事は、XML-RPCでは読めないため、公開記事は公開APIから読む
+    try {
+      const p = await publicRequest(cfg, `/wp/v2/posts/${Number(id)}?_fields=id,title,content,link,modified_gmt,status`);
+      if (p.content?.rendered && !p.content.protected) {
+        return { id: p.id, title: plainText(p.title?.rendered), html: String(p.content.rendered), url: p.link, modified: p.modified_gmt ? `${p.modified_gmt}Z` : null, status: p.status };
+      }
+    } catch { /* 公開APIが使えないサイトは、XML-RPCで読む */ }
     const p = await xmlrpc(cfg, 'wp.getPost', [cfg.blogId, cfg.username, cfg.password, Number(id), ['post_title', 'post_content', 'link', 'post_modified_gmt', 'post_status']]);
     return { id: Number(id), title: String(p.post_title || ''), html: String(p.post_content || ''), url: p.link, modified: xmlDate(p.post_modified_gmt), status: p.post_status };
   }
   const p = await request(cfg, `/wp/v2/posts/${Number(id)}?context=edit&_fields=id,title,content,link,modified_gmt,status`);
-  return { id: p.id, title: String(p.title?.raw ?? p.title?.rendered ?? ''), html: String(p.content?.raw ?? p.content?.rendered ?? ''), url: p.link, modified: p.modified_gmt ? `${p.modified_gmt}Z` : null, status: p.status };
+  return { id: p.id, title: String(p.title?.raw ?? plainText(p.title?.rendered)), html: String(p.content?.raw ?? p.content?.rendered ?? ''), url: p.link, modified: p.modified_gmt ? `${p.modified_gmt}Z` : null, status: p.status };
 }
 
 // AIに渡すための、記事の構成と内容（見出し・段落・リスト・表）を、テキストにする

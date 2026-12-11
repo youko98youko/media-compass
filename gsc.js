@@ -66,7 +66,11 @@ async function tokenRequest(cfg, params) {
     signal: AbortSignal.timeout(15000),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`Google認証エラー: ${data.error_description || data.error || res.status}`);
+  if (!res.ok) {
+    // 更新用トークンの期限切れ・取り消し。利用者が連携し直す必要がある
+    if (params.grant_type === 'refresh_token' && data.error === 'invalid_grant') throw new Error('Googleとの接続の期限が切れています。「設定」の画面で、Search Consoleを「連携し直す」してください');
+    throw new Error(`Google認証エラー: ${data.error_description || data.error || res.status}`);
+  }
   return data;
 }
 

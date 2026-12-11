@@ -11,7 +11,7 @@ const primary = require('./primary');
 const TITLE_PREFIX = '【リライト案】';
 
 // ---- リライト候補の判定（ルールベース。しきい値は、運用しながら調整する想定） ----
-function evaluate(article, cur, prev, now = Date.now()) {
+function evaluate(article, cur, prev, hasGsc, now = Date.now()) {
   const reasons = [];
   let score = 0;
   const modified = article.modified ? Date.parse(article.modified) : null;
@@ -52,7 +52,8 @@ function evaluate(article, cur, prev, now = Date.now()) {
     reasons.push(`最終更新から ${Math.floor(ageDays / 30)}か月以上たっている`);
     score += ageDays >= 730 ? 20 : 10;
   }
-  if (ageDays !== null && ageDays >= 180 && (!cur || cur.impressions < 10)) {
+  // 実績を取得できていないときは、「表示がない」とは言えないため、この理由は付けない
+  if (hasGsc && ageDays !== null && ageDays >= 180 && (!cur || cur.impressions < 10)) {
     reasons.push('直近28日で、検索での表示がほとんどない');
     score += 8;
   }
@@ -167,11 +168,14 @@ function install(app, ctx) {
       } else {
         note = 'GSCが未連携（またはサイトが未選択）のため、記事の更新日だけで判定しています。GSCと連携すると、順位やクリックの変化も使えます。';
       }
+      if (posts.limited && !wp.isAdmin) {
+        note = `このサイトは公開記事の一覧APIを使えないため、接続ユーザーが編集できる記事だけを取り込んでいます（投稿者権限では、ご自身の記事のみ）。${note}`;
+      }
       const articles = posts.map((p) => {
         const key = gsc.normUrl(p.url);
         const cur = perf ? perf.cur.get(key) || null : null;
         const prev = perf ? perf.prev.get(key) || null : null;
-        const cand = evaluate(p, cur, prev);
+        const cand = evaluate(p, cur, prev, !!perf);
         return { id: p.id, title: p.title, url: p.url, date: p.date, modified: p.modified, cur, prev, candidate: cand };
       }).sort((a, b) => b.candidate.score - a.candidate.score || String(a.modified).localeCompare(String(b.modified)));
       accounts.updateRegisteredMedia(req.user.id, reg.id, { articles, articlesSyncedAt: new Date().toISOString(), articlesPeriods: perf ? perf.periods : null, articlesNote: note });

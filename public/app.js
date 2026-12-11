@@ -247,7 +247,7 @@ function shell(innerHtml, { active = true } = {}) {
       </div>`;
   app.innerHTML = `
     <div class="appbar">
-      <span class="brand">メディアコンパス極<span class="ver">v1.03</span></span>
+      <span class="brand">メディアコンパス極<span class="ver">v1.04</span></span>
       ${navHtml}
       ${state.user ? `<span class="acct">👤 ${esc(state.user.username)} <a href="#" data-logout>ログアウト</a></span>` : ''}
       <span class="mode-badge ${state.aiEnabled ? 'ai' : 'sim'}"><span class="dot"></span>${state.aiEnabled ? 'AI連携中（ChatGPT）' : 'シミュレーションモード'}</span>
@@ -3087,7 +3087,7 @@ function drawArticles() {
         <span style="font-size:11px;color:var(--sub);">公開 ${esc(fmtD(a.date))}／更新 ${esc(fmtD(a.modified))}</span>
       </div>
       <h3 style="margin:6px 0;"><a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.title)}</a></h3>
-      <div style="font-size:12.5px;color:var(--sub);">${metricLine(a.cur, a.prev)}</div>
+      <div style="font-size:12.5px;color:var(--sub);">${d.periods ? metricLine(a.cur, a.prev) : '検索実績：未取得'}</div>
       ${c.reasons && c.reasons.length ? `<ul class="reason-list" style="margin-top:6px;">${c.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}
       <div class="btn-row">
         ${rw ? '<button class="btn outline small" data-act="view">施策を見る</button>' : ''}
