@@ -75,6 +75,15 @@ function addItem(userId, regId, { category, text, question, themeTitle, source }
   return item;
 }
 
+// ヒアリングで前の質問に戻ったとき、その回答で追加した項目だけを取り消す
+function removeItem(userId, regId, itemId) {
+  const reg = accounts.getRegisteredMedia(userId, regId);
+  const list = reg?.primaryInfo || [];
+  if (!list.some((x) => x.id === itemId)) return false;
+  accounts.updateRegisteredMedia(userId, regId, { primaryInfo: list.filter((x) => x.id !== itemId) });
+  return true;
+}
+
 function install(app, { onChange }) {
   const withMedia = (req, res, next) => {
     if (!accounts.ENABLED) return res.status(404).json({ error: 'accounts_disabled' });
@@ -134,4 +143,4 @@ function install(app, { onChange }) {
   });
 }
 
-module.exports = { install, addItem, isEmptyAnswer, profileText, promptItems, PROFILE_FIELDS, CATEGORIES };
+module.exports = { install, addItem, removeItem, isEmptyAnswer, profileText, promptItems, PROFILE_FIELDS, CATEGORIES };

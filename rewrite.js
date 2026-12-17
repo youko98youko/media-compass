@@ -191,7 +191,7 @@ function install(app, ctx) {
     const ctx2 = guard(req, res);
     if (!ctx2) return;
     const { m, reg } = ctx2;
-    if (!AI_ENABLED) return res.status(400).json({ error: 'リライト案の作成には、AI連携（OpenAIのAPIキー）が必要です' });
+    if (!AI_ENABLED) return res.status(400).json({ error: 'リライト案の作成には、AI連携（GeminiまたはOpenAIのAPIキー）が必要です' });
     const wp = loadWp(req, m);
     if (!wp?.real) return res.status(400).json({ error: 'wordpress_not_connected' });
     const article = (reg.articles || []).find((a) => String(a.id) === String(req.body?.articleId));

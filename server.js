@@ -34,10 +34,30 @@ app.get('/', (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-const MODEL = process.env.OPENAI_MODEL || 'gpt-4.1';
+const gemini = require('./gemini');
+const keywords = require('./keywords');
+// AIの分担：
+//   ・最初の文章（ヒアリング・構成・記事本文・リライト）… OpenAI（ChatGPT）。キーがなければGemini
+//   ・仕上げ（記事の校正）と、挿入画像の生成（Nano Banana）… Gemini。GEMINI_API_KEY があるとき
+// 環境変数 AI_TEXT_PROVIDER=gemini で、最初の文章もGeminiにできる。AI_IMAGE_PROVIDER=openai で、画像をOpenAIにできる。
+const HAS_OPENAI = !!process.env.OPENAI_API_KEY;
+const HAS_GEMINI = !!process.env.GEMINI_API_KEY;
+const AI_PROVIDER = (() => { // 最初の文章を作るAI
+  const want = String(process.env.AI_TEXT_PROVIDER || '').toLowerCase();
+  if (want === 'gemini' && HAS_GEMINI) return 'gemini';
+  if (HAS_OPENAI) return 'openai';
+  if (HAS_GEMINI) return 'gemini';
+  return '';
+})();
+const IMAGE_PROVIDER = String(process.env.AI_IMAGE_PROVIDER || '').toLowerCase() === 'openai' && HAS_OPENAI ? 'openai' : (HAS_GEMINI ? 'gemini' : (HAS_OPENAI ? 'openai' : ''));
+const PROOFREAD_ENABLED = HAS_GEMINI && gemini.PROOFREAD_ON;
+const providerName = (p) => (p === 'gemini' ? 'Gemini' : p === 'openai' ? 'ChatGPT' : '');
+const AI_LABEL = AI_PROVIDER === 'openai' && HAS_GEMINI ? 'ChatGPT＋Gemini' : providerName(AI_PROVIDER);
+const AI_IMAGE_LABEL = providerName(IMAGE_PROVIDER);
+const MODEL = AI_PROVIDER === 'gemini' ? gemini.TEXT_MODEL : (process.env.OPENAI_MODEL || 'gpt-4.1');
 // 公開環境（Render）では、ログイン（PUBLIC_LOGIN=1）を設定するまで、AIは有効にしない。
 // （誰でも使える状態で、APIキーの利用料が使われてしまうのを防ぐ）
-const AI_KEY_SET = !!process.env.OPENAI_API_KEY;
+const AI_KEY_SET = !!AI_PROVIDER;
 const AI_ENABLED = AI_KEY_SET && (!process.env.RENDER || accounts.ENABLED);
 if (AI_KEY_SET && !AI_ENABLED) console.warn('[AI] 公開環境では、ログインを設定（環境変数 PUBLIC_LOGIN=1 と ACCOUNT_USERS）するまで、AI連携は無効です。');
 
@@ -176,11 +196,19 @@ function newId(prefix) {
 }
 
 // ---------------------------------------------------------------
-// AI 呼び出し（OpenAI Chat Completions API）。未設定時はシミュレーションへフォールバック。
+// AI 呼び出し（Gemini API または OpenAI Chat Completions API）。未設定時はシミュレーションへフォールバック。
 // ---------------------------------------------------------------
+async function callAI(systemPrompt, userPrompt) {
+  if (AI_PROVIDER === 'gemini') {
+    if (!spendAi('text')) throw new Error('AIの1日の利用上限に達しました（翌日に再開します）');
+    return gemini.generateText(systemPrompt, userPrompt);
+  }
+  return callOpenAI(systemPrompt, userPrompt);
+}
+
 async function callOpenAI(systemPrompt, userPrompt) {
   if (!spendAi('text')) throw new Error('AIの1日の利用上限に達しました（翌日に再開します）');
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+  const res = await fetch(`${process.env.OPENAI_API_BASE || 'https://api.openai.com'}/v1/chat/completions`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -228,7 +256,7 @@ function extractJSON(text) {
 async function getStructured({ system, user, simulate, label }) {
   if (AI_ENABLED) {
     try {
-      const raw = await callOpenAI(system, user);
+      const raw = await callAI(system, user);
       return { data: extractJSON(raw), mode: 'ai' };
     } catch (err) {
       console.warn(`[AI呼び出し失敗・シミュレーションにフォールバック: ${label}]`, err.message);
@@ -667,27 +695,64 @@ const FALLBACK_QUESTIONS = [
   { question: '記事を読んだ読者に、どんな行動や状態になってほしいですか？', hint: '例：自社サイトをAI検索に引用されるよう改善し、問い合わせにつなげる' },
   { question: '今のメディアの強みや、これまでの記事のうち、活かしたいもの・扱わないものはありますか？', hint: '例：SEOの実績は活かす。ツール紹介の記事は扱わない' },
 ];
+// 回答の候補を作るための材料：このメディアの既存記事と、Search Consoleの検索語（実データだけ。デモ値は使わない）
+async function contentMaterial(req, m) {
+  const reg = regOf(m);
+  const a = m.existingAnalysis?.real ? m.existingAnalysis : null;
+  let titles = [...(reg?.articles || [])]
+    .sort((x, y) => (y.cur?.impressions || 0) - (x.cur?.impressions || 0))
+    .slice(0, 60)
+    .map((x) => `${x.title}${x.cur ? `（表示${x.cur.impressions}・クリック${x.cur.clicks}）` : ''}`);
+  if (!titles.length) titles = (m.crawl?.pages || []).slice(0, 40).map((p) => p.title);
+  if (!titles.length) titles = (a?.headingSample || []).map((p) => p.title);
+
+  let search = a?.gsc?.real ? a.gsc : null;
+  if (!search) {
+    loadGsc(req, m);
+    applyRegisteredSite(req, m);
+    if (m.gsc?.siteUrl) {
+      try { search = await gsc.fetchSummary(m.gsc); } catch (e) { console.warn('[回答候補：GSCの取得失敗]', e.message); }
+    }
+  }
+  const queries = (search?.topQueries || []).slice(0, 20).map((q) => `${q.query}（表示${q.impressions}・クリック${q.clicks}・順位${q.position}）`);
+
+  const parts = [];
+  if (a?.siteSummary) parts.push(`メディアの概要: ${a.siteSummary}（${a.industry || ''}）`);
+  if (a?.topicsCovered?.length) parts.push(`扱っているテーマ: ${a.topicsCovered.map((t) => t.name).join('、')}`);
+  if (titles.length) parts.push(`既存記事のタイトル:\n${titles.map((t) => `- ${t}`).join('\n')}`);
+  if (queries.length) parts.push(`Search Consoleの主な検索語:\n${queries.map((t) => `- ${t}`).join('\n')}`);
+  return { text: parts.join('\n'), basis: { articles: titles.length, queries: queries.length } };
+}
+
 app.post('/api/media/direction/questions', async (req, res) => {
   const m = getMediaProfile(req, res);
   if (!m) return;
   const mode = INTENT_MODES[req.body?.mode] ? req.body.mode : 'expand';
   const text = clip(req.body?.text, 1000);
   if (!text) return res.status(400).json({ error: '今後の方針を書いてください' });
-  const a = m.existingAnalysis;
-  const current = a ? `現在のメディア: ${a.siteSummary || ''}（${a.industry || ''}）／現在の主なテーマ: ${(a.topicsCovered || []).map((t) => t.name).join('、')}` : '現在のメディアの情報: なし';
+  const material = await contentMaterial(req, m);
+  const current = material.text ? `既存コンテンツの材料:\n${material.text}` : '既存コンテンツの材料: なし';
   const { data, mode: aiMode } = await getStructured({
     system: `あなたは、メディア戦略のヒアリング担当です。ユーザーが書いた「今後の方針」を、記事テーマの設計に使えるほど具体的にするために、追加で確認すべき質問を、ちょうど3つ作ってください。
 観点は、対象読者／目指す成果（読者や事業がどうなればよいか）／扱う範囲（現在のテーマとの関係、活かしたい強み、扱わない領域）です。方針の文章で、すでに書かれている観点は避け、足りない点を優先してください。
-質問は、1文で短く、専門用語を使いすぎないこと。hint には、回答の書き方の例を1つ書いてください。結果はJSONで返してください。
-フォーマット: {"questions":[{"question":"","hint":""}]}`,
+質問は、1文で短く、専門用語を使いすぎないこと。hint には、回答の書き方の例を1つ書いてください。
+ユーザーが迷わないように、各質問に、回答の候補 suggestions を2〜3個付けてください。候補は、ユーザーがそのまま自分の回答として使える、短い1文にします。
+候補は「既存コンテンツの材料」（記事のタイトル、検索語）や登録情報から読み取れることだけを根拠にし、basis に、根拠にした記事や検索語を短く書いてください。
+材料から言えないこと（実績の数字、事業の方針など）を作らないでください。材料がなければ、suggestions は空の配列にします。結果はJSONで返してください。
+フォーマット: {"questions":[{"question":"","hint":"","suggestions":[{"text":"","basis":""}]}]}`,
     user: `方針の種類: ${INTENT_MODES[mode]}\n今後の方針: ${text}\n${current}${knownText(m) ? `\n\n次の情報は登録済みです。ここから分かることは、質問しないでください。\n${knownText(m)}` : ''}`,
     label: 'direction-questions',
     simulate: () => ({ questions: FALLBACK_QUESTIONS }),
   });
   let qs = (Array.isArray(data.questions) ? data.questions : []).slice(0, 3)
-    .map((q) => ({ question: clip(q && q.question, 200), hint: clip(q && q.hint, 200) })).filter((q) => q.question);
+    .map((q) => ({
+      question: clip(q && q.question, 200),
+      hint: clip(q && q.hint, 200),
+      suggestions: (Array.isArray(q && q.suggestions) ? q.suggestions : []).slice(0, 3)
+        .map((x) => ({ text: clip(x && x.text, 200), basis: clip(x && x.basis, 120) })).filter((x) => x.text),
+    })).filter((q) => q.question);
   for (const f of FALLBACK_QUESTIONS) if (qs.length < 3 && !qs.some((q) => q.question === f.question)) qs.push(f);
-  res.json({ questions: qs, mode: aiMode });
+  res.json({ questions: qs, mode: aiMode, basis: material.basis });
 });
 
 app.post('/api/media/direction', async (req, res) => {
@@ -830,8 +895,8 @@ async function generateThemes(m) {
   const infos = primaryInfoFor(m);
   const system = `あなたはSEO戦略コンサルタントです。メディアの方向性（テーマ領域）と事業情報をもとに、「今、作るべき記事テーマ」を3個、優先度の高い順にJSONで提案してください。
 最優先のテーマ領域から最低2個を選び、事業ヒアリングで得た強み・実績が活かせるテーマを優先してください。
-フォーマット: {"themes":[{"title":"記事タイトル案","keyword":"想定キーワード","priority":"高|中|低","reasons":["作るべき理由"],"searchIntent":"想定検索ニーズ","competition":"競合状況の推測","volumeEstimate":"検索ボリュームの推測（大・中・小のいずれか＋一言）","usablePrimaryInfoIds":["使える一次情報のid"],"missingInfoHint":"記事をより独自にするために不足している情報"}]}
-reasonsは2〜4個。usablePrimaryInfoIdsは与えられた一次情報のidのみを使い、無ければ空配列。検索ボリュームと競合は実データがないため推測であることを前提にしてください。`;
+フォーマット: {"themes":[{"title":"記事タイトル案","keyword":"想定キーワード","keywordCandidates":["keywordと同じ検索意図の別の候補"],"priority":"高|中|低","reasons":["作るべき理由"],"searchIntent":"想定検索ニーズ","competition":"競合状況の推測","volumeEstimate":"検索ボリュームの推測（大・中・小のいずれか＋一言）","usablePrimaryInfoIds":["使える一次情報のid"],"missingInfoHint":"記事をより独自にするために不足している情報"}]}
+keywordCandidatesは、keyword以外に3〜4個（実際に検索されそうな短い語の組み合わせ）。reasonsは2〜4個。usablePrimaryInfoIdsは与えられた一次情報のidのみを使い、無ければ空配列。検索ボリュームと競合は実データがないため推測であることを前提にしてください。`;
   const user = `${mediaContextText(m)}\n既存メディアの分析結果: ${m.existingAnalysis ? JSON.stringify(m.existingAnalysis) : 'なし'}${existingTitlesText(m)}\n利用できる一次情報: ${JSON.stringify(infos)}`;
 
   const { data, mode } = await getStructured({
@@ -850,6 +915,9 @@ reasonsは2〜4個。usablePrimaryInfoIdsは与えられた一次情報のidの�
       id: `ai_theme${i + 1}`,
       title: String(t.title),
       keyword: String(t.keyword),
+      keywords: [...new Set([t.keyword, ...(Array.isArray(t.keywordCandidates) ? t.keywordCandidates : [])].map((k) => clip(k, 100)).filter(Boolean))]
+        .slice(0, 5).map((k) => ({ keyword: k, volume: null })),
+      searchVolume: null,
       priority: ['高', '中', '低'].includes(t.priority) ? t.priority : '中',
       reasons: Array.isArray(t.reasons) && t.reasons.length ? t.reasons.map(String) : ['AIが方向性から提案したテーマです'],
       searchIntent: String(t.searchIntent || ''),
@@ -861,12 +929,35 @@ reasonsは2〜4個。usablePrimaryInfoIdsは与えられた一次情報のidの�
       missingInfoHint: String(t.missingInfoHint || '実際の事例や具体的な数字'),
     };
   });
-  return { themes, mode };
+  const volumeError = await applyVolumes(themes);
+  return { themes, mode, volumeError };
+}
+
+// 検索ボリュームのAPIが設定されていれば、候補の語を測り、いちばん多い語を対策キーワードにする。
+// テーマの順番は、優先度（方向性）を先に見て、同じ優先度の中で、ボリュームの多い順にする。
+async function applyVolumes(themes) {
+  if (!keywords.status().configured) return null;
+  let volumes;
+  try {
+    volumes = await keywords.getVolumes(themes.flatMap((t) => t.keywords.map((k) => k.keyword)));
+  } catch (e) {
+    console.warn('[検索ボリュームの取得失敗]', e.message);
+    return e.message;
+  }
+  for (const t of themes) {
+    t.keywords = t.keywords.map((k) => ({ keyword: k.keyword, volume: volumes.get(k.keyword) ?? null }))
+      .sort((a, b) => (b.volume ?? -1) - (a.volume ?? -1));
+    const best = t.keywords[0];
+    if (best && best.volume !== null) { t.keyword = best.keyword; t.searchVolume = best.volume; }
+  }
+  const rank = { 高: 0, 中: 1, 低: 2 };
+  themes.sort((a, b) => rank[a.priority] - rank[b.priority] || (b.searchVolume ?? -1) - (a.searchVolume ?? -1));
+  return null;
 }
 
 app.get('/api/themes', async (req, res) => {
   // ログイン必須の環境で、ログインしていない人には、画面の準備に必要な情報（AI・GSCの有効/無効）だけを返す
-  if (accounts.ENABLED && !req.user) return res.json({ themes: [], themesMode: 'fixed', aiEnabled: AI_ENABLED, gscEnabled: gsc.enabled(), direction: null });
+  if (accounts.ENABLED && !req.user) return res.json({ themes: [], themesMode: 'fixed', aiEnabled: AI_ENABLED, aiLabel: AI_LABEL, aiImageLabel: AI_IMAGE_LABEL, gscEnabled: gsc.enabled(), direction: null });
   let themes = fixedThemesFor();
   let themesMode = 'fixed';
   let direction = null;
@@ -886,14 +977,20 @@ app.get('/api/themes', async (req, res) => {
     }
   }
 
-  res.json({ themes, themesMode, aiEnabled: AI_ENABLED, gscEnabled: gsc.enabled(), direction });
+  res.json({ keywordVolume: keywords.status(), volumeError: (mediaId && ownedMedia(req, mediaId)?.themes?.volumeError) || null, themes, themesMode, aiEnabled: AI_ENABLED, aiLabel: AI_LABEL, aiImageLabel: AI_IMAGE_LABEL, gscEnabled: gsc.enabled(), direction });
 });
 
+// 設定画面用：検索ボリュームのAPIが設定されているか（キーの値は返さない）
+app.get('/api/keywords/status', (req, res) => res.json(keywords.status()));
+
 app.post('/api/session', (req, res) => {
-  const { themeId, mediaId } = req.body || {};
+  const { themeId, mediaId, keyword } = req.body || {};
   const m = mediaId ? ownedMedia(req, mediaId) : null;
-  const theme = (m?.themes?.themes || fixedThemesFor()).find((t) => t.id === themeId);
+  let theme = (m?.themes?.themes || fixedThemesFor()).find((t) => t.id === themeId);
   if (!theme) return res.status(400).json({ error: 'invalid themeId' });
+  // 利用者が、候補の中から対策キーワードを選んだ場合
+  const chosen = (theme.keywords || []).find((k) => k.keyword === keyword);
+  if (chosen) theme = { ...theme, keyword: chosen.keyword, searchVolume: chosen.volume };
 
   // このメディアに蓄積した一次情報を、この記事で使えるようにする。テーマに合うとAIが選んだものを先に並べる。
   // （登録済みメディアと、AIが提案したテーマでは、保存されている情報だけを使う。
@@ -915,7 +1012,7 @@ app.post('/api/session', (req, res) => {
     theme,
     availablePrimaryInfo,
     mediaContext: mediaContextText(m),
-    hearing: { history: [], lastQuestion: null, done: false, maxQuestions: 3 },
+    hearing: { history: [], lastQuestion: null, done: false, maxQuestions: 3, rejected: [], rerolls: 0 },
     outline: null,
     article: null,
     publishedArticleId: null,
@@ -942,36 +1039,79 @@ const HEARING_TEMPLATES = [
   (theme) => `現場の実感として、一般的に言われていることと違うと感じるポイントはありますか？`,
 ];
 
+// 「質問を変える」ときの、AIが使えない場合の予備の質問
+const REROLL_TEMPLATES = [
+  (theme) => `「${theme.title}」で、お客様が最初に不安に感じるのは、どんなことですか？`,
+  (theme) => `${theme.title}について、初めての方に必ず伝えていることは何ですか？`,
+  (theme) => `${theme.title}で、よくある失敗や勘違いがあれば教えてください。`,
+];
+const MAX_REROLLS = 10; // 1記事あたりの「質問を変える」の上限（費用の暴走防止）
+const answered = (s) => s.hearing.history.filter((h) => !h.skipped); // スキップした質問は、記事の材料にしない
+
 app.post('/api/hearing/next', async (req, res) => {
   const s = getSession(req, res);
   if (!s) return;
-  const { answer } = req.body || {};
+  const { answer, action } = req.body || {};
+  const h = s.hearing;
+
+  // 前の質問に戻る：直前の回答を取り消して、同じ質問をもう一度出す
+  if (action === 'back') {
+    const last = h.history.pop();
+    if (!last) return res.status(400).json({ error: '戻れる質問がありません' });
+    const unsaved = !!last.savedId && primary.removeItem(s.userId, s.regId, last.savedId);
+    h.lastQuestion = last.question;
+    h.done = false;
+    return res.json({ done: false, question: last.question, previousAnswer: last.answer, questionNumber: h.history.length + 1, maxQuestions: h.maxQuestions, unsaved });
+  }
+
+  // 残りの質問をすべてスキップする
+  if (action === 'skipAll') {
+    h.lastQuestion = null;
+    h.done = true;
+    return res.json({ done: true, history: h.history });
+  }
 
   let saved = false;
-  if (answer && s.hearing.lastQuestion) {
-    s.hearing.history.push({ question: s.hearing.lastQuestion, answer });
+  let reroll = null;
+  if (action === 'another' || action === 'easier') {
+    if (!h.lastQuestion) return res.status(400).json({ error: '変更できる質問がありません' });
+    if (h.rerolls >= MAX_REROLLS) return res.status(429).json({ error: `質問の変更は、1記事あたり${MAX_REROLLS}回までです。回答するか、スキップしてください` });
+    h.rerolls += 1;
+    h.rejected.push(h.lastQuestion);
+    reroll = action;
+  } else if (action === 'skip' && h.lastQuestion) {
+    h.history.push({ question: h.lastQuestion, answer: '', skipped: true });
+    h.lastQuestion = null;
+  } else if (answer && h.lastQuestion) {
+    const entry = { question: h.lastQuestion, answer };
+    h.history.push(entry);
     // 回答は、このメディアの一次情報として残し、次の記事やリライトでも使う
     if (s.userId && s.regId && !primary.isEmptyAnswer(answer)) {
-      saved = !!primary.addItem(s.userId, s.regId, { category: '現場の知見・ノウハウ', text: answer, question: s.hearing.lastQuestion, themeTitle: s.theme.title, source: 'hearing' });
+      const before = new Set((accounts.getRegisteredMedia(s.userId, s.regId)?.primaryInfo || []).map((x) => x.id));
+      const item = primary.addItem(s.userId, s.regId, { category: '現場の知見・ノウハウ', text: answer, question: h.lastQuestion, themeTitle: s.theme.title, source: 'hearing' });
+      saved = !!item;
+      if (item && !before.has(item.id)) entry.savedId = item.id;
     }
-    s.hearing.lastQuestion = null;
+    h.lastQuestion = null;
   }
 
-  if (s.hearing.history.length >= s.hearing.maxQuestions) {
-    s.hearing.done = true;
-    return res.json({ done: true, history: s.hearing.history, saved });
+  if (!reroll && h.history.length >= h.maxQuestions) {
+    h.done = true;
+    return res.json({ done: true, history: h.history, saved });
   }
+  h.done = false;
 
   const system = 'あなたは日本語のSEO・コンテンツ編集者です。企業独自の一次情報（実績・事例・現場の声）を引き出すための、短く具体的な質問を1つだけJSONで返してください。フォーマット: {"question": "質問文"}';
-  const user = `${ctxLine(s)}記事テーマ: ${s.theme.title}\n検索キーワード: ${s.theme.keyword}\n既に登録済みの一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\n不足していると推測される情報: ${s.theme.missingInfoHint}\nこれまでのヒアリング履歴: ${JSON.stringify(s.hearing.history)}\n\n上記を踏まえ、登録済みの一次情報や、これまでの回答で分かることは聞かず、まだ分かっていない、記事の独自性を高めるための質問を1つ生成してください。`;
+  const user = `${ctxLine(s)}記事テーマ: ${s.theme.title}\n検索キーワード: ${s.theme.keyword}\n既に登録済みの一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\n不足していると推測される情報: ${s.theme.missingInfoHint}\nこれまでのヒアリング履歴: ${JSON.stringify(answered(s).map((x) => ({ question: x.question, answer: x.answer })))}${[...h.rejected, ...h.history.filter((x) => x.skipped).map((x) => x.question)].length ? `\n答えにくいと言われた質問（同じ内容は聞かない）: ${[...h.rejected, ...h.history.filter((x) => x.skipped).map((x) => x.question)].join(' / ')}` : ''}\n\n上記を踏まえ、登録済みの一次情報や、これまでの回答で分かることは聞かず、まだ分かっていない、記事の独自性を高めるための質問を1つ生成してください。${reroll === 'easier' ? '\n今回は、特別な数字や事例がなくても、日々の経験から1〜2文で答えられる、やさしい質問にしてください。' : reroll === 'another' ? '\n直前の質問とは、別の切り口の質問にしてください。' : ''}`;
 
   const { data, mode } = await getStructured({
     system,
     user,
     label: 'hearing',
-    simulate: () => ({ question: HEARING_TEMPLATES[s.hearing.history.length](s.theme) }),
+    simulate: () => ({ question: (reroll ? REROLL_TEMPLATES[(h.rerolls - 1) % REROLL_TEMPLATES.length] : HEARING_TEMPLATES[h.history.length % HEARING_TEMPLATES.length])(s.theme) }),
   });
 
+  if (typeof data.question !== 'string' || !data.question.trim()) data.question = REROLL_TEMPLATES[h.rejected.length % REROLL_TEMPLATES.length](s.theme);
   s.hearing.lastQuestion = data.question;
   res.json({ done: false, question: data.question, questionNumber: s.hearing.history.length + 1, maxQuestions: s.hearing.maxQuestions, mode, saved });
 });
@@ -992,7 +1132,7 @@ app.post('/api/outline', async (req, res) => {
 
   const system = `あなたは日本語のSEO編集者です。与えられた情報から、検索ユーザーの疑問に答えつつ、企業独自の一次情報を活かした記事構成をJSONで返してください。フォーマット: {"title":"","intro":"導入文","sections":[{"h2":"","h3s":["",""],"summary":"このセクションで書く内容の要約"}]}。sectionsは3〜4個。
 ${FACT_RULES}`;
-  const user = `${ctxLine(s)}記事テーマ: ${s.theme.title}\nキーワード: ${s.theme.keyword}\n検索意図: ${s.theme.searchIntent}\n一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\nヒアリングで得た情報: ${s.hearing.history.map((h) => `Q:${h.question} A:${h.answer}`).join(' / ') || 'なし'}`;
+  const user = `${ctxLine(s)}記事テーマ: ${s.theme.title}\nキーワード: ${s.theme.keyword}\n検索意図: ${s.theme.searchIntent}\n一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\nヒアリングで得た情報: ${answered(s).map((h) => `Q:${h.question} A:${h.answer}`).join(' / ') || 'なし'}`;
 
   const { data, mode } = await getStructured({
     system,
@@ -1003,7 +1143,7 @@ ${FACT_RULES}`;
       intro: `「${s.theme.title}」で悩んでいませんか？現場での実績をもとに、失敗しないポイントを解説します。`,
       sections: [
         { h2: `${s.theme.title}とは`, h3s: ['基本的な考え方'], summary: '検索ユーザーの前提知識を整理する' },
-        { h2: '現場でよくあるご相談', h3s: s.hearing.history.map((h) => h.answer.slice(0, 18)), summary: 'ヒアリングで得た自社ならではの情報を紹介する' },
+        { h2: '現場でよくあるご相談', h3s: answered(s).map((h) => h.answer.slice(0, 18)), summary: 'ヒアリングで得た自社ならではの情報を紹介する' },
         { h2: '選び方・進め方のポイント', h3s: ['チェックすべき点', '失敗しやすい点'], summary: '実務目線での注意点を解説する' },
         { h2: 'まとめ', h3s: [], summary: '要点を整理し、相談を促す' },
       ],
@@ -1023,7 +1163,7 @@ app.post('/api/article', async (req, res) => {
   if (!s.outline) return res.status(400).json({ error: 'outline not generated yet' });
 
   // 引用は、実際の情報があるときだけ入れる（ないのに入れさせると、実在しない「現場の声」が作られる）
-  const answers = s.hearing.history.filter((h) => !primary.isEmptyAnswer(h.answer));
+  const answers = answered(s).filter((h) => !primary.isEmptyAnswer(h.answer));
   const hasFacts = s.availablePrimaryInfo.length > 0 || answers.length > 0;
   const system = `あなたは日本語のSEO編集者兼デザイナーです。以下のブロック形式のJSONで、独自性の高い記事本文を生成してください。
 一般論だけで終わらせず、与えられた「一次情報」「ヒアリング回答」のうち、記事テーマに関係するものを、具体的に本文に反映してください。
@@ -1042,7 +1182,7 @@ ${FACT_RULES}
  - {"type":"cta","text":"相談を促す一言","buttonLabel":"無料相談する"}
 必ずhero画像を1つ、H2ごとに本文paragraphを1つ以上、listまたはtableを最低1つ、calloutを1つ、末尾にctaを1つ含めてください。
 ${hasFacts ? 'quoteは、一次情報かヒアリング回答の内容をそのまま活かせる場合にだけ入れてください（言い換えて、内容を足さないこと）。' : '一次情報がないため、quoteは入れないでください。'}`;
-  const user = `${ctxLine(s)}記事構成: ${JSON.stringify(s.outline)}\n一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\nヒアリング回答: ${s.hearing.history.map((h) => `Q:${h.question} A:${h.answer}`).join(' / ') || 'なし'}`;
+  const user = `${ctxLine(s)}記事構成: ${JSON.stringify(s.outline)}\n一次情報: ${s.availablePrimaryInfo.map((p) => `${p.label}: ${p.text}`).join(' / ')}\nヒアリング回答: ${answered(s).map((h) => `Q:${h.question} A:${h.answer}`).join(' / ') || 'なし'}`;
 
   const { data, mode } = await getStructured({
     system,
@@ -1051,8 +1191,19 @@ ${hasFacts ? 'quoteは、一次情報かヒアリング回答の内容をその�
     simulate: () => simulateArticle(s),
   });
 
+  // 仕上げ：最初の文章（OpenAI）を、Geminiに渡して、誤字・文法・不自然な表現だけを校正する（内容は変えない）。失敗しても、校正なしのまま進める。
+  let proofread = null;
+  if (mode === 'ai' && PROOFREAD_ENABLED && spendAi('text')) {
+    try {
+      proofread = await gemini.proofreadArticle(data);
+    } catch (err) {
+      console.warn('[校正失敗・校正なしのまま進めます]', err.message);
+      proofread = { changed: 0, failed: true };
+    }
+  }
+
   s.article = data;
-  res.json({ article: data, mode });
+  res.json({ article: data, mode, proofread });
 });
 
 function simulateArticle(s) {
@@ -1062,10 +1213,10 @@ function simulateArticle(s) {
   (s.outline?.sections || []).forEach((sec, i) => {
     blocks.push({ type: 'h2', text: sec.h2 });
     blocks.push({ type: 'paragraph', text: `${sec.h2}について、${sec.summary || '重要なポイント'}を押さえておくことが大切です。` });
-    if (i === 1 && s.hearing.history.length) {
+    if (i === 1 && answered(s).length) {
       blocks.push({
         type: 'quote',
-        text: s.hearing.history[0].answer,
+        text: answered(s)[0].answer,
         cite: '（お客様対応の実例より）',
       });
     }
@@ -1131,7 +1282,7 @@ app.post('/api/article/regenerate-block', async (req, res) => {
 // ---------------------------------------------------------------
 // 公開（3.17を仮の1クリック公開として簡略化）
 // ---------------------------------------------------------------
-// 挿入画像の生成（OpenAI Images API）。AI連携が有効なときだけ使える。
+// 挿入画像の生成（Gemini の Nano Banana、または OpenAI Images API）。AI連携が有効なときだけ使える。
 app.post('/api/image/generate', async (req, res) => {
   const s = getSession(req, res);
   if (!s) return;
@@ -1144,7 +1295,8 @@ app.post('/api/image/generate', async (req, res) => {
   if (!spendAi('image')) return res.status(429).json({ error: '画像生成の1日の利用上限に達しました（翌日に再開します）' });
   s.imageCount = (s.imageCount || 0) + 1;
   try {
-    const { buffer, mime } = await images.generate(images.buildPrompt(s.theme.title, block));
+    const prompt = images.buildPrompt(s.theme.title, block);
+    const { buffer, mime } = IMAGE_PROVIDER === 'gemini' ? await gemini.generateImage(prompt) : await images.generate(prompt);
     block.src = `/api/image/${images.put(buffer, mime)}`;
     res.json({ src: block.src });
   } catch (e) {
@@ -1324,5 +1476,13 @@ function refreshThemes(userId, regId) {
 
 app.listen(PORT, () => {
   console.log(`メディアコンパス極プロトタイプ起動: http://localhost:${PORT}`);
-  console.log(AI_ENABLED ? `AI連携: 有効 (model=${MODEL})` : 'AI連携: 未設定のためシミュレーションモードで動作します');
+  console.log(AI_ENABLED ? `AI連携: 有効 (最初の文章=${providerName(AI_PROVIDER)} model=${MODEL} / 校正=${PROOFREAD_ENABLED ? `Gemini ${gemini.PROOFREAD_MODEL}` : 'なし'} / 画像=${IMAGE_PROVIDER === 'gemini' ? `Gemini ${gemini.IMAGE_MODEL}` : providerName(IMAGE_PROVIDER)})` : 'AI連携: 未設定のためシミュレーションモードで動作します');
+  if (AI_ENABLED && HAS_GEMINI) {
+    // 使うGeminiのモデル名が実在するかを確認する（見つからなければ、環境変数のモデル名の見直しを案内）
+    const used = [...(AI_PROVIDER === 'gemini' ? [gemini.TEXT_MODEL] : []), ...(PROOFREAD_ENABLED ? [gemini.PROOFREAD_MODEL] : []), ...(IMAGE_PROVIDER === 'gemini' ? [gemini.IMAGE_MODEL] : [])];
+    gemini.checkModels(used).then((rs) => rs.forEach((r) => {
+      if (r.ok) console.log(`[Gemini] モデル確認OK: ${r.model}`);
+      else console.warn(`[Gemini] モデルを確認できません: ${r.model}（HTTP ${r.status}${r.error ? ' ' + r.error : ''}）。環境変数 GEMINI_MODEL／GEMINI_IMAGE_MODEL／GEMINI_PROOFREAD_MODEL のモデル名と、APIキーを確認してください。`);
+    })).catch(() => {});
+  }
 });

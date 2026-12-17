@@ -5,6 +5,8 @@ const app = document.getElementById('app');
 
 const state = {
   aiEnabled: false,
+  aiLabel: 'AI',
+  aiImageLabel: 'AI',
   themes: [],
   sessionId: null,
   theme: null,
@@ -247,10 +249,10 @@ function shell(innerHtml, { active = true } = {}) {
       </div>`;
   app.innerHTML = `
     <div class="appbar">
-      <span class="brand">メディアコンパス極<span class="ver">v1.04</span></span>
+      <span class="brand">メディアコンパス極<span class="ver">v1.06</span></span>
       ${navHtml}
       ${state.user ? `<span class="acct">👤 ${esc(state.user.username)} <a href="#" data-logout>ログアウト</a></span>` : ''}
-      <span class="mode-badge ${state.aiEnabled ? 'ai' : 'sim'}"><span class="dot"></span>${state.aiEnabled ? 'AI連携中（ChatGPT）' : 'シミュレーションモード'}</span>
+      <span class="mode-badge ${state.aiEnabled ? 'ai' : 'sim'}"><span class="dot"></span>${state.aiEnabled ? `AI連携中（${esc(state.aiLabel)}）` : 'シミュレーションモード'}</span>
     </div>
     ${stepperHtml}
     ${innerHtml}
@@ -722,10 +724,12 @@ function renderExistingUnderstand() {
         <div class="btn-row">
           <button class="btn navy" id="go-analyze-gsc">GSCと連携して分析する →</button>
           <button class="btn outline" id="go-analyze-nogsc">GSCと連携しないで分析する →</button>
+          <button class="btn ghost" id="understand-back">← 戻る</button>
         </div>
       </div>
     </div>
   `, { active: false, nav: false });
+  document.getElementById('understand-back').addEventListener('click', () => (reg ? renderMediaChoice() : renderMediaState()));
   const reselect = document.getElementById('reselect-media');
   if (reselect) reselect.addEventListener('click', (e) => { e.preventDefault(); renderMediaChoice(); });
 
@@ -1227,7 +1231,7 @@ function renderExistingAnalysisResult() {
         <div class="eyebrow">STEP 0-2 ・ メディア理解（既存）</div>
         <h1>分析結果</h1>
         <p>
-          ${analysis.real ? `実際にサイト（${esc(analysis.siteUrl)}）を巡回し、AI（ChatGPT）が分析した結果です。` : 'デモ用の固定データによる分析結果です（シミュレーションモード）。'}
+          ${analysis.real ? `実際にサイト（${esc(analysis.siteUrl)}）を巡回し、AI（${esc(state.aiLabel)}）が分析した結果です。` : 'デモ用の固定データによる分析結果です（シミュレーションモード）。'}
           ${analysis.gsc && analysis.gsc.real ? 'Google Search Consoleの実データも使っています。' : analysis.withGsc ? 'GSC連携の検索クエリはデモ値です。' : 'GSCとは連携していないため、サイトの記事内容のみで分析しています。'}
           ${analysis.withWordpress ? 'WordPressとも接続し、記事の見出し構成まで取得しています。' : ''}
         </p>
@@ -1265,11 +1269,12 @@ function renderExistingAnalysisResult() {
           </div>
         `).join('')}
         ` : ''}
-        <div class="btn-row"><button class="btn navy" id="go-direction">メディアの方向性を見る →</button></div>
+        <div class="btn-row"><button class="btn navy" id="go-direction">メディアの方向性を見る →</button><button class="btn ghost" id="analysis-back">← 分析をやり直す</button></div>
       </div>
     </div>
   `, { active: false, nav: false });
   document.getElementById('go-direction').addEventListener('click', () => startDirectionIntent());
+  document.getElementById('analysis-back').addEventListener('click', renderExistingUnderstand);
   pushHistory();
 }
 
@@ -1450,6 +1455,28 @@ async function startDirectionIntent() {
   renderDirectionIntent();
 }
 
+// 今後の方針をもとに、AIの追加質問と回答の候補を作る
+async function askDirectionQuestions() {
+  const it = state.dirIntent;
+  const text = (it.text || '').trim();
+  if (!text) return;
+  shell(`<div class="wrap"><div class="loading-box"><div class="spinner"></div>AIが、追加の質問と回答の候補を考えています…</div></div>`, { active: false });
+  try {
+    const r = await api('/api/media/direction/questions', { body: { mediaId: state.mediaId, mode: it.mode, text } });
+    it.questions = r.questions;
+    it.answers = r.questions.map(() => '');
+    it.basis = r.basis || null;
+    it.stage = 'questions';
+    renderDirectionIntent();
+  } catch (e) {
+    if (e.authExpired) return;
+    it.stage = 'input';
+    renderDirectionIntent();
+    const el = document.getElementById('di-error');
+    if (el) el.textContent = '質問を作成できませんでした。「質問なしで設計する」を選ぶか、もう一度お試しください';
+  }
+}
+
 function currentIntent(withQa) {
   const it = state.dirIntent;
   const qa = withQa ? it.questions.map((q, i) => ({ question: q.question, answer: (it.answers[i] || '').trim() })).filter((x) => x.answer) : [];
@@ -1461,10 +1488,21 @@ function renderDirectionIntent() {
   const it = state.dirIntent;
 
   if (it.stage === 'questions') {
+    const basis = it.basis || { articles: 0, queries: 0 };
+    const hasSuggestions = it.questions.some((q) => (q.suggestions || []).length);
+    const basisText = [basis.articles ? `既存記事${basis.articles}件` : '', basis.queries ? `Search Consoleの検索語${basis.queries}件` : ''].filter(Boolean).join('と、');
+    const basisNote = hasSuggestions
+      ? `回答の候補は、${basisText || '登録されている情報'}をもとに、AIが作りました。合うものを押すと回答欄に入ります（もう一度押すと外れます）。内容は、自由に書き直せます。`
+      : '回答の候補は、まだありません。記事の取り込みやSearch Consoleの連携をすると、候補を作れるようになります。下の「質問と候補を作り直す」も使えます。';
+    const picks = (q, i) => (q.suggestions || []).map((x, j) => {
+      const on = (it.answers[i] || '').includes(x.text);
+      return `<button type="button" class="btn small ${on ? 'navy' : 'outline'}" data-sug="${i}:${j}" style="display:block;width:100%;text-align:left;white-space:normal;margin-top:6px;">${on ? '✓ ' : '＋ '}${esc(x.text)}${x.basis ? `<span style="display:block;font-size:11px;font-weight:400;opacity:.75;">根拠：${esc(x.basis)}</span>` : ''}</button>`;
+    }).join('');
     const qs = it.questions.map((q, i) => `
       <div class="card">
         <label for="dq-${i}" style="display:block;font-weight:700;font-size:14px;margin-bottom:6px;">Q${i + 1}. ${esc(q.question)}</label>
         <textarea id="dq-${i}" data-q="${i}" rows="2" maxlength="600" placeholder="${esc(q.hint ? `例：${q.hint.replace(/^例[：:]\s*/, '')}` : '')}" style="width:100%;font-family:inherit;font-size:13.5px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;box-sizing:border-box;">${esc(it.answers[i] || '')}</textarea>
+        <div data-sug-list="${i}">${picks(q, i)}</div>
       </div>`).join('');
     shell(`
       <div class="wrap">
@@ -1476,8 +1514,9 @@ function renderDirectionIntent() {
         <div class="card">
           <div style="font-size:11.5px;color:var(--sub);margin-bottom:4px;">今後の方針（${esc(INTENT_LABELS[it.mode][0])}）</div>
           <div style="font-size:14px;line-height:1.7;">${esc(it.text)}</div>
-          <div class="btn-row"><button class="btn ghost small" id="di-back">方針を書き直す</button></div>
+          <div class="btn-row"><button class="btn ghost small" id="di-back">← 方針を書き直す</button><button class="btn ghost small" id="di-again">質問と候補を作り直す</button></div>
         </div>
+        <div style="font-size:12px;color:var(--sub);margin:0 0 8px;">${basisNote}</div>
         ${qs}
         <div class="btn-row">
           <button class="btn gold" id="di-design">この内容で、方向性を設計する →</button>
@@ -1486,6 +1525,20 @@ function renderDirectionIntent() {
       </div>
     `, { active: false });
     app.querySelectorAll('[data-q]').forEach((ta) => ta.addEventListener('input', () => { it.answers[Number(ta.dataset.q)] = ta.value; }));
+    app.querySelectorAll('[data-sug]').forEach((btn) => btn.addEventListener('click', () => {
+      const [i, j] = btn.dataset.sug.split(':').map(Number);
+      const text = it.questions[i].suggestions[j].text;
+      const cur = it.answers[i] || '';
+      const next = cur.includes(text) ? cur.replace(text, '').replace(/\n{2,}/g, '\n').trim() : [cur.trim(), text].filter(Boolean).join('\n');
+      if (next.length > 600) { toast('回答欄の文字数の上限（600字）を超えるため、追加できません'); return; }
+      it.answers[i] = next;
+      const y = window.scrollY;
+      replaceNextHistory = true; // 候補を選ぶたびに、「戻る」の履歴を増やさない
+      renderDirectionIntent();
+      replaceNextHistory = false;
+      window.scrollTo(0, y);
+    }));
+    document.getElementById('di-again').addEventListener('click', () => askDirectionQuestions());
     document.getElementById('di-back').addEventListener('click', () => { it.stage = 'input'; renderDirectionIntent(); });
     document.getElementById('di-design').addEventListener('click', () => designDirection(currentIntent(true)));
     document.getElementById('di-skip').addEventListener('click', () => designDirection(currentIntent(false)));
@@ -1515,6 +1568,7 @@ function renderDirectionIntent() {
       <div class="btn-row">
         <button class="btn gold" id="di-ask">AIに追加質問してもらう →</button>
         <button class="btn ghost" id="di-go"></button>
+        <button class="btn ghost" id="di-prev">← 戻る</button>
       </div>
       <div id="di-error" style="color:var(--danger);font-size:12.5px;margin-top:8px;"></div>
     </div>
@@ -1534,23 +1588,8 @@ function renderDirectionIntent() {
   app.querySelectorAll('input[name="di-mode"]').forEach((r) => r.addEventListener('change', () => { it.mode = r.value; refresh(); }));
   refresh();
   go.addEventListener('click', () => designDirection(currentIntent(false)));
-  ask.addEventListener('click', async () => {
-    const text = (it.text || '').trim();
-    if (!text) return;
-    shell(`<div class="wrap"><div class="loading-box"><div class="spinner"></div>AIが、追加の質問を考えています…</div></div>`, { active: false });
-    try {
-      const r = await api('/api/media/direction/questions', { body: { mediaId: state.mediaId, mode: it.mode, text } });
-      it.questions = r.questions;
-      it.answers = r.questions.map(() => '');
-      it.stage = 'questions';
-      renderDirectionIntent();
-    } catch (e) {
-      if (e.authExpired) return;
-      renderDirectionIntent();
-      const el = document.getElementById('di-error');
-      if (el) el.textContent = '質問を作成できませんでした。「質問なしで設計する」を選ぶか、もう一度お試しください';
-    }
-  });
+  ask.addEventListener('click', () => askDirectionQuestions());
+  document.getElementById('di-prev').addEventListener('click', () => (state.existingAnalysis ? renderExistingAnalysisResult() : renderDirectionSummary()));
   pushHistory();
 }
 
@@ -1667,10 +1706,12 @@ function renderDirectionConfirm() {
       ${rows}
       ${dirEdit.idx === 'new' ? clusterFormHtml(dirEdit.draft) : '<div class="btn-row"><button class="btn outline small" id="cl-add">＋ テーマ領域を追加</button></div>'}
       <div style="font-size:11px;color:var(--sub);margin:10px 0;">未定：業種別テーマ体系をゼロ生成するか雛形を用意するか</div>
-      <div class="btn-row"><button class="btn gold" id="confirm-direction">この方向性で進める →</button></div>
+      <div class="btn-row"><button class="btn gold" id="confirm-direction">この方向性で進める →</button>${state.mediaState === 'existing' ? '<button class="btn ghost" id="redo-intent">← 方針を入力し直す</button>' : ''}</div>
     </div>
   `, { active: false });
   document.getElementById('confirm-direction').addEventListener('click', confirmDirection);
+  const redo = document.getElementById('redo-intent');
+  if (redo) redo.addEventListener('click', startDirectionIntent);
   bindClusterEditing(renderDirectionConfirm);
   pushHistory();
 }
@@ -1811,6 +1852,9 @@ async function renderSettings() {
   }
   const wpDemo = !wpStatus.connected && connected && !state.wordpressReal;
 
+  let kw = { configured: false };
+  try { kw = await api('/api/keywords/status'); } catch (e) { if (e.authExpired) return; }
+
   const gscBody = gscStatus.connected ? `
         <div class="info-box">
           <div class="h">接続中（実際のGoogleと連携）</div>
@@ -1886,6 +1930,13 @@ async function renderSettings() {
           </div>
         `}
       </div>
+      <div class="card">
+        <h3 style="margin:0 0 4px;">検索ボリュームの取得</h3>
+        <p style="font-size:12.5px;color:var(--sub);margin:0 0 10px;">記事テーマの対策キーワードを選ぶときに、月間の検索ボリュームを測り、多い語を優先します。</p>
+        ${kw.configured
+          ? `<div class="info-box"><div class="h">設定済み（${esc(kw.label)}）</div>テーマの提案と一緒に、検索ボリュームを取得します。</div>`
+          : '<div class="missing-box"><div class="h">未設定</div>検索ボリュームを取得するAPIが、まだ設定されていません。それまでは、AIの推測値を表示し、キーワードは候補から手で選べます。APIを決めたら、サーバーの設定（環境変数）で有効にします。</div>'}
+      </div>
     </div>
   `, { active: false });
 
@@ -1926,17 +1977,20 @@ async function renderSettings() {
 async function renderDashboard() {
   state.screen = 'dashboard';
   shell(`<div class="wrap"><div class="loading-box"><div class="spinner"></div>${state.mediaId && state.aiEnabled ? 'AIが、方向性と事業情報から「今、作るべき記事テーマ」を考えています…（10〜20秒ほどかかります）' : '読み込み中…'}</div></div>`, { active: false });
-  let themes, aiEnabled, direction, themesMode;
+  let themes, aiEnabled, aiLabel, aiImageLabel, direction, themesMode, keywordVolume, volumeError;
   try {
     const q = state.mediaId ? `?mediaId=${encodeURIComponent(state.mediaId)}` : '';
-    ({ themes, aiEnabled, direction, themesMode } = await api(`/api/themes${q}`));
+    ({ themes, aiEnabled, aiLabel, aiImageLabel, direction, themesMode, keywordVolume, volumeError } = await api(`/api/themes${q}`));
   } catch (err) {
     showFatalError(err);
     return;
   }
   state.themes = themes;
   state.themesMode = themesMode;
+  state.keywordVolume = keywordVolume || null;
   state.aiEnabled = aiEnabled;
+  if (aiLabel) state.aiLabel = aiLabel;
+  if (aiImageLabel) state.aiImageLabel = aiImageLabel;
   if (direction) state.direction = direction;
 
   const directionBanner = state.direction && state.direction.topCluster ? `
@@ -1953,7 +2007,7 @@ async function renderDashboard() {
       <h3>${esc(t.title)}</h3>
       <div class="field-grid">
         <div class="k">想定キーワード</div><div class="v">${esc(t.keyword)}</div>
-        ${t.volumeEstimate ? `<div class="k">検索ボリューム</div><div class="v">${esc(t.volumeEstimate)} <span class="pill grey">AI推測</span></div>` : ''}
+        ${volumeRowHtml(t)}
       </div>
       <ul class="reason-list">${t.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
       <div class="btn-row"><button class="btn gold small" data-theme-go="${t.id}">このテーマを見る →</button></div>
@@ -1967,11 +2021,15 @@ async function renderDashboard() {
         <p>検索需要・競合状況・自社の一次情報をもとに、次に作るべき記事テーマを優先順位付きで提示します。</p>
       </div>
       ${directionBanner}
-      ${state.themes.some((t) => t.estimated) ? '<div class="info-box"><div class="h">この提案について</div>テーマはAI（ChatGPT）が、方向性・事業情報・事業ヒアリングの回答から生成しました。検索ボリューム・競合状況はAIの推測値です（外部の検索データ連携が済むまでの暫定表示で、実データではありません）。</div>' : ''}
+      ${state.themes.some((t) => t.estimated) ? `<div class="info-box"><div class="h">この提案について</div>テーマはAI（${esc(state.aiLabel)}）が、方向性・事業情報・事業ヒアリングの回答から生成しました。${state.keywordVolume && state.keywordVolume.configured ? '検索ボリュームは、連携した外部データの値です。競合状況はAIの推測です。' : '検索ボリューム・競合状況はAIの推測値です（検索ボリュームのAPIは未設定です。「設定」画面で状況を確認できます）。'}</div>` : ''}
+      ${volumeError ? `<div class="missing-box"><div class="h">検索ボリュームを取得できませんでした</div>${esc(volumeError)}（AIの推測値を表示しています）</div>` : ''}
       ${cards}
+      ${state.direction ? '<div class="btn-row"><button class="btn ghost" id="dash-back">← 方向性を見直す</button></div>' : ''}
     </div>
   `, { active: false });
 
+  const dashBack = document.getElementById('dash-back');
+  if (dashBack) dashBack.addEventListener('click', () => renderDirectionSummary());
   const viewDir = document.getElementById('view-direction');
   if (viewDir) viewDir.addEventListener('click', (e) => { e.preventDefault(); renderDirectionSummary(); });
 
@@ -1982,6 +2040,25 @@ async function renderDashboard() {
     c.addEventListener('click', (e) => { if (!e.target.closest('button')) selectTheme(c.dataset.theme); });
   });
   pushHistory();
+}
+
+// 検索ボリュームの表示：APIの値があればそれを、なければAIの推測を出す
+function volumeRowHtml(t) {
+  if (typeof t.searchVolume === 'number') return `<div class="k">検索ボリューム</div><div class="v">月間 ${t.searchVolume.toLocaleString('ja-JP')} <span class="pill ok">実データ</span></div>`;
+  return t.volumeEstimate ? `<div class="k">検索ボリューム</div><div class="v">${esc(t.volumeEstimate)} <span class="pill grey">AI推測</span></div>` : '';
+}
+
+// 対策キーワードの候補（テーマ詳細で選ぶ）
+function keywordPickHtml(t) {
+  const list = t.keywords || [];
+  if (list.length < 2) return '';
+  const rows = list.map((k, i) => `
+    <label style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid var(--line);font-size:13px;cursor:pointer;">
+      <input type="radio" name="kw" value="${i}" ${k.keyword === t.keyword ? 'checked' : ''}>
+      <span style="flex:1;min-width:0;">${esc(k.keyword)}</span>
+      <span style="font-size:12px;color:var(--sub);">${typeof k.volume === 'number' ? `月間 ${k.volume.toLocaleString('ja-JP')}` : 'ボリューム未測定'}</span>
+    </label>`).join('');
+  return `<div style="font-size:12.5px;font-weight:700;color:var(--sub);margin:12px 0 4px;">対策するキーワードを選ぶ</div>${rows}`;
 }
 
 async function selectTheme(themeId) {
@@ -1997,6 +2074,7 @@ async function selectTheme(themeId) {
   state.rewriteArticle = null;
   state.theme = theme;
   state.availablePrimaryInfo = availablePrimaryInfo;
+  state.themeId = themeId;
   state.hearing = { history: [], question: null, questionNumber: 0, maxQuestions: 3, done: false, loading: false };
   state.outline = null;
   state.article = null;
@@ -2022,8 +2100,9 @@ function renderThemeDetail() {
           <div class="k">想定キーワード</div><div class="v">${esc(t.keyword)}</div>
           <div class="k">想定検索ニーズ</div><div class="v">${esc(t.searchIntent)}</div>
           <div class="k">競合状況</div><div class="v">${esc(t.competition)}${t.estimated ? ' <span class="pill grey">AI推測</span>' : ''}</div>
-          ${t.volumeEstimate ? `<div class="k">検索ボリューム</div><div class="v">${esc(t.volumeEstimate)} <span class="pill grey">AI推測</span></div>` : ''}
+          ${volumeRowHtml(t)}
         </div>
+        ${keywordPickHtml(t)}
         <div class="k" style="font-size:12.5px;font-weight:700;color:var(--sub);margin-top:10px;">作るべき理由</div>
         <ul class="reason-list">${t.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
         <div class="btn-row">
@@ -2034,6 +2113,20 @@ function renderThemeDetail() {
     </div>
   `);
   document.getElementById('go-primary').addEventListener('click', renderPrimaryInfo);
+  app.querySelectorAll('input[name="kw"]').forEach((r) => r.addEventListener('change', async () => {
+    // まだ何も進めていないので、選んだキーワードで、記事の作業を作り直す
+    const keyword = t.keywords[Number(r.value)].keyword;
+    try {
+      const d = await api('/api/session', { body: { themeId: state.themeId, mediaId: state.mediaId, keyword } });
+      state.sessionId = d.sessionId;
+      state.theme = d.theme;
+      state.availablePrimaryInfo = d.availablePrimaryInfo;
+      state.hearing = { history: [], question: null, questionNumber: 0, maxQuestions: 3, done: false, loading: false };
+      state.outline = null;
+      state.article = null;
+      renderThemeDetail();
+    } catch (e) { if (!e.authExpired) toast('キーワードを変更できませんでした。ダッシュボードから選び直してください'); }
+  }));
   document.getElementById('back-dash').addEventListener('click', renderDashboard);
   pushHistory();
 }
@@ -2066,12 +2159,19 @@ function renderPrimaryInfo() {
           ${esc(state.theme.missingInfoHint)}
         </div>
         <div class="btn-row">
-          <button class="btn navy" id="go-hearing">AIに質問してもらう →</button>
+          <button class="btn navy" id="go-hearing">${state.hearing.question || state.hearing.history.length || state.hearing.done ? 'AIヒアリングに戻る →' : 'AIに質問してもらう →'}</button>
+          <button class="btn outline" id="skip-all-primary">質問をスキップして、記事構成へ →</button>
+          <button class="btn ghost" id="back-theme">← テーマ詳細に戻る</button>
         </div>
       </div>
     </div>
   `);
-  document.getElementById('go-hearing').addEventListener('click', () => { renderHearing(); askNextQuestion(); });
+  document.getElementById('go-hearing').addEventListener('click', () => {
+    renderHearing();
+    if (!state.hearing.question && !state.hearing.done) askNextQuestion();
+  });
+  document.getElementById('skip-all-primary').addEventListener('click', skipAllQuestions);
+  document.getElementById('back-theme').addEventListener('click', renderThemeDetail);
   pushHistory();
 }
 
@@ -2082,8 +2182,10 @@ function renderHearing() {
   state.screen = 'hearing';
   const log = state.hearing.history.flatMap((h) => [
     `<div class="bub ai"><div class="who">AI</div>${esc(h.question)}</div>`,
-    `<div class="bub user">${esc(h.answer)}</div>`,
+    `<div class="bub user">${h.skipped ? '（スキップ）' : esc(h.answer)}</div>`,
   ]).join('');
+  const h = state.hearing;
+  const answeredCount = h.history.filter((x) => !x.skipped).length;
   const currentQ = state.hearing.question
     ? `<div class="bub ai"><div class="who">AI</div>${esc(state.hearing.question)}</div>`
     : '';
@@ -2101,13 +2203,28 @@ function renderHearing() {
         <div class="chat-log" id="chat-log">${log}${currentQ}${thinking}</div>
         ${state.hearing.savedCount ? `<div style="font-size:11.5px;color:var(--ok);margin:4px 0 8px;">✓ 回答${state.hearing.savedCount}件を「一次情報」に保存しました</div>` : ''}
         ${state.hearing.done ? `
-          <div class="btn-row"><button class="btn navy" id="go-outline">記事構成を生成する →</button></div>
+          <div class="btn-row">
+            <button class="btn navy" id="go-outline">${state.outline ? '作成済みの記事構成へ →' : '記事構成を生成する →'}</button>
+            ${h.history.length ? '<button class="btn ghost" id="hearing-undo">← 前の質問に戻る</button>' : ''}
+            ${h.history.length < h.maxQuestions ? '<button class="btn ghost" id="hearing-resume">質問に答える</button>' : ''}
+          </div>
         ` : `
           <div class="chat-input-row">
-            <textarea id="answer-input" placeholder="回答を入力してください…" ${state.hearing.loading ? 'disabled' : ''}></textarea>
+            <textarea id="answer-input" placeholder="回答を入力してください…" ${state.hearing.loading ? 'disabled' : ''}>${esc(h.draft || '')}</textarea>
             <button class="btn navy" id="send-answer" ${state.hearing.loading ? 'disabled' : ''}>送信</button>
           </div>
+          <div class="btn-row">
+            <button class="btn outline small" id="q-another" ${h.loading || !h.question ? 'disabled' : ''}>別の質問に変える</button>
+            <button class="btn outline small" id="q-easier" ${h.loading || !h.question ? 'disabled' : ''}>もっと答えやすい質問にする</button>
+            <button class="btn ghost small" id="q-skip" ${h.loading || !h.question ? 'disabled' : ''}>この質問をスキップ</button>
+            <button class="btn ghost small" id="q-skip-all" ${h.loading ? 'disabled' : ''}>残りをスキップして構成へ</button>
+          </div>
+          ${answeredCount === 0 ? '<div style="font-size:11.5px;color:var(--sub);">答えなくても記事は作れます。ただし、答えるほど、他社にはない内容になります。</div>' : ''}
         `}
+        <div class="btn-row">
+          ${!h.done && h.history.length ? `<button class="btn ghost small" id="hearing-undo" ${h.loading ? 'disabled' : ''}>← 前の質問に戻る</button>` : ''}
+          <button class="btn ghost small" id="hearing-back-info" ${h.loading ? 'disabled' : ''}>← 一次情報の確認に戻る</button>
+        </div>
       </div>
     </div>
   `);
@@ -2117,7 +2234,17 @@ function renderHearing() {
   const sendBtn = document.getElementById('send-answer');
   if (sendBtn) sendBtn.addEventListener('click', submitAnswer);
   const goOutline = document.getElementById('go-outline');
-  if (goOutline) goOutline.addEventListener('click', renderOutlineGenerating);
+  if (goOutline) goOutline.addEventListener('click', () => (state.outline ? renderOutline() : renderOutlineGenerating()));
+  const on = (id, fn) => { const el = document.getElementById(id); if (el) el.addEventListener('click', fn); };
+  on('q-another', () => hearingAction('another'));
+  on('q-easier', () => hearingAction('easier'));
+  on('q-skip', () => hearingAction('skip'));
+  on('q-skip-all', skipAllQuestions);
+  on('hearing-undo', undoAnswer);
+  on('hearing-resume', () => { state.hearing.done = false; askNextQuestion(); });
+  on('hearing-back-info', renderPrimaryInfo);
+  const input = document.getElementById('answer-input');
+  if (input) input.addEventListener('input', () => { state.hearing.draft = input.value; });
   if (!state.hearing.loading && (state.hearing.question || state.hearing.done || state.hearing.history.length)) pushHistory();
 }
 
@@ -2147,6 +2274,8 @@ async function submitAnswer() {
   if (!answer) { toast('回答を入力してください'); return; }
   state.hearing.history.push({ question: state.hearing.question, answer });
   state.hearing.question = null;
+  state.hearing.draft = '';
+  state.outline = null; // 回答が変わったので、記事構成は作り直す
   state.hearing.loading = true;
   renderHearing();
   try {
@@ -2167,6 +2296,70 @@ async function submitAnswer() {
   renderHearing();
 }
 
+// 質問を変える（another / easier）・この質問をスキップする（skip）
+async function hearingAction(action) {
+  const h = state.hearing;
+  const previous = h.question;
+  if (!previous || h.loading) return;
+  if (action === 'skip') {
+    h.history.push({ question: previous, answer: '', skipped: true });
+    state.outline = null;
+  }
+  h.question = null;
+  h.draft = '';
+  h.loading = true;
+  renderHearing();
+  try {
+    const r = await api('/api/hearing/next', { body: { sessionId: state.sessionId, action } });
+    h.loading = false;
+    if (r.done) h.done = true;
+    else { h.question = r.question; h.questionNumber = r.questionNumber; }
+  } catch (e) {
+    h.loading = false;
+    if (e.authExpired) return;
+    if (action === 'skip') h.done = true;
+    else h.question = previous;
+    toast(e.message && e.message !== 'NO_SERVER' ? e.message : '質問を変更できませんでした');
+  }
+  renderHearing();
+}
+
+// 前の質問に戻る（直前の回答を取り消して、書き直せるようにする）
+async function undoAnswer() {
+  const h = state.hearing;
+  if (h.loading) return;
+  try {
+    const r = await api('/api/hearing/next', { body: { sessionId: state.sessionId, action: 'back' } });
+    h.history.pop();
+    h.done = false;
+    h.question = r.question;
+    h.questionNumber = r.questionNumber;
+    h.draft = r.previousAnswer || '';
+    if (r.unsaved) h.savedCount = Math.max(0, (h.savedCount || 0) - 1);
+    state.outline = null;
+  } catch (e) {
+    if (e.authExpired) return;
+    toast('前の質問に戻れませんでした');
+  }
+  renderHearing();
+}
+
+// 残りの質問をすべてスキップして、記事構成へ進む
+async function skipAllQuestions() {
+  try {
+    await api('/api/hearing/next', { body: { sessionId: state.sessionId, action: 'skipAll' } });
+  } catch (e) {
+    if (!e.authExpired) toast('スキップできませんでした。もう一度お試しください');
+    return;
+  }
+  if (!state.hearing.done) state.outline = null;
+  state.hearing.question = null;
+  state.hearing.draft = '';
+  state.hearing.done = true;
+  if (state.outline) renderOutline();
+  else renderOutlineGenerating();
+}
+
 // ---------------------------------------------------------------
 // STEP 5: 記事構成生成
 // ---------------------------------------------------------------
@@ -2177,13 +2370,17 @@ async function renderOutlineGenerating() {
     const { outline, mode } = await api('/api/outline', { body: { sessionId: state.sessionId } });
     state.outline = outline;
     state.lastMode = mode;
+    state.article = null; // 構成を作り直したので、記事も作り直す
   } catch (e) {
     toast('記事構成の生成に失敗しました');
   }
+  if (!state.outline) { renderHearing(); return; }
   renderOutline();
 }
 
 function renderOutline() {
+  state.screen = 'outline';
+  if (!state.outline) { renderHearing(); return; }
   const o = state.outline;
   const sections = (o.sections || []).map((s) => `
     <div class="outline-item">
@@ -2203,12 +2400,20 @@ function renderOutline() {
       <div class="card">
         ${sections}
         <div class="btn-row">
-          <button class="btn navy" id="go-generate">この構成で記事を生成する →</button>
+          ${state.article
+            ? '<button class="btn navy" id="go-article">作成済みの記事へ →</button><button class="btn outline" id="go-generate">記事を作り直す（編集内容と画像は消えます）</button>'
+            : '<button class="btn navy" id="go-generate">この構成で記事を生成する →</button>'}
+          <button class="btn ghost" id="redo-outline">構成を作り直す</button>
+          <button class="btn ghost" id="back-hearing">← ヒアリングに戻る</button>
         </div>
       </div>
     </div>
   `);
   document.getElementById('go-generate').addEventListener('click', renderArticleGenerating);
+  const goArticle = document.getElementById('go-article');
+  if (goArticle) goArticle.addEventListener('click', renderArticleEdit);
+  document.getElementById('redo-outline').addEventListener('click', renderOutlineGenerating);
+  document.getElementById('back-hearing').addEventListener('click', renderHearing);
   pushHistory();
 }
 
@@ -2219,14 +2424,18 @@ async function renderArticleGenerating() {
   state.screen = 'generating';
   shell(`<div class="wrap"><div class="loading-box"><div class="spinner"></div>AIが本文・図解・装飾を生成しています…（一次情報とヒアリング回答を反映中）</div></div>`);
   try {
-    const { article, mode } = await api('/api/article', { body: { sessionId: state.sessionId } });
+    const { article, mode, proofread } = await api('/api/article', { body: { sessionId: state.sessionId } });
     state.article = article;
     state.lastMode = mode;
+    state.lastProofread = proofread || null;
+    state.autoImagesFor = null; // 新しい本文なので、画像も自動で作り直す
+    imageBusy.clear();
     await loadMediaLinks(); // 登録済みのリンクを読み込む
     applyDefaultCtaLink(); // 前回使ったリンクを、ボタンの初期値にする
   } catch (e) {
     toast('記事生成に失敗しました');
   }
+  if (!state.article) { renderOutline(); return; }
   state.screen = 'articleEdit';
   renderArticleEdit();
 }
@@ -2258,10 +2467,12 @@ async function generateImage(i) {
   imageBusy.add(i);
   refreshImageBlock(i);
   let ok = true;
+  const article = state.article;
   try {
     const res = await fetch('/api/image/generate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: state.sessionId, blockIndex: i }) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || '画像を生成できませんでした');
+    if (state.article !== article) return false; // 記事を作り直した後に届いた画像は、使わない
     state.article.blocks[i].src = data.src;
   } catch (e) {
     ok = false;
@@ -2524,14 +2735,15 @@ function renderArticleEdit() {
       </div>
       <div class="card">
         ${rw ? `<div class="info-box" style="margin-bottom:12px;"><div class="h">リライト案です（元の記事：<a href="${esc(rw.url)}" target="_blank" rel="noopener">${esc(rw.title)}</a>）</div>「WordPressに新しい下書きとして保存」を押すと、「【リライト案】」を付けた<b>新しい下書き</b>を作ります。公開中の元の記事には、手を加えません。「【要確認】」の箇所は、人が確認してから、使ってください。</div>` : ''}
-        <div style="font-size:11.5px;color:var(--sub);margin-bottom:10px;">使用した一次情報・ヒアリング回答は本文中に反映されています。<span class="proto-tag">生成モード: ${state.lastMode || (state.aiEnabled ? 'ai' : 'simulated')}</span></div>
+        <div style="font-size:11.5px;color:var(--sub);margin-bottom:10px;">使用した一次情報・ヒアリング回答は本文中に反映されています。<span class="proto-tag">生成モード: ${state.lastMode || (state.aiEnabled ? 'ai' : 'simulated')}</span>${state.lastProofread ? (state.lastProofread.failed ? ' <span class="proto-tag">校正：失敗（校正なし）</span>' : ` <span class="proto-tag">校正済み（${state.lastProofread.changed}か所を修正）</span>`) : ''}</div>
         ${state.aiEnabled ? `<div class="info-box" style="margin-bottom:12px;">
-          <div class="h">挿入画像は、AI（OpenAI）が自動で生成します</div>
-          記事を開くと、画像が上から順に生成されます（1枚につき数十秒）。気に入らない画像は、各画像の「再生成」で作り直せます。画像を1枚生成するごとに、OpenAIの利用料がかかります（費用が膨らまないよう、1記事あたりの生成回数には上限があります）。
+          <div class="h">挿入画像は、AI（${esc(state.aiImageLabel)}）が自動で生成します</div>
+          記事を開くと、画像が上から順に生成されます（1枚につき数十秒）。気に入らない画像は、各画像の「再生成」で作り直せます。画像を1枚生成するごとに、AIの利用料がかかります（費用が膨らまないよう、1記事あたりの生成回数には上限があります）。
           <div style="margin-top:6px;"><button class="btn outline small" id="gen-all-images" type="button">未生成の画像をまとめて生成</button></div>
         </div>` : ''}
         ${blocksHtml}
         <div class="btn-row">
+          ${!rw && state.outline ? '<button class="btn ghost" id="back-outline">← 記事構成に戻る</button>' : ''}
           <button class="btn ghost" id="save-draft">編集内容を保存</button>
           <button class="btn outline" id="go-export">WordPress用のHTMLを書き出す</button>
           <button class="btn gold" id="go-publish">${state.wordpressConnected && state.wordpressReal ? (rw ? 'WordPressに新しい下書きとして保存 →' : 'WordPressに下書き保存 →') : '公開する →'}</button>
@@ -2547,6 +2759,11 @@ function renderArticleEdit() {
   const genAll = document.getElementById('gen-all-images');
   if (genAll) genAll.addEventListener('click', generateAllImages);
   document.getElementById('go-export').addEventListener('click', renderExport);
+  const backOutline = document.getElementById('back-outline');
+  if (backOutline) backOutline.addEventListener('click', async () => {
+    try { await api('/api/article/save', { body: { sessionId: state.sessionId, article: state.article } }); } catch (e) { if (e.authExpired) return; }
+    renderOutline();
+  });
   document.getElementById('save-draft').addEventListener('click', async () => {
     await api('/api/article/save', { body: { sessionId: state.sessionId, article: state.article } });
     toast('編集内容を保存しました');
@@ -3589,8 +3806,10 @@ window.addEventListener('popstate', (e) => {
 // 起動時にAI連携の有効/無効を取得してから最初の画面を描画する（バッジの表示を正しくするため）
 (async () => {
   try {
-    const { aiEnabled, gscEnabled } = await api('/api/themes');
+    const { aiEnabled, aiLabel, aiImageLabel, gscEnabled } = await api('/api/themes');
     state.aiEnabled = !!aiEnabled;
+    if (aiLabel) state.aiLabel = aiLabel;
+    if (aiImageLabel) state.aiImageLabel = aiImageLabel;
     state.gscEnabled = !!gscEnabled;
     const me = await api('/api/auth/me');
     state.accountsEnabled = !!me.enabled;
@@ -3611,7 +3830,7 @@ function restoreAfterReload() {
   const snap = h.snapshot;
   // ログインし直して別のアカウントになっていたら、前の人の画面は出さない
   if ((snap.user && snap.user.id) !== (state.user && state.user.id)) return false;
-  const fresh = { aiEnabled: state.aiEnabled, gscEnabled: state.gscEnabled, accountsEnabled: state.accountsEnabled, user: state.user };
+  const fresh = { aiEnabled: state.aiEnabled, aiLabel: state.aiLabel, aiImageLabel: state.aiImageLabel, gscEnabled: state.gscEnabled, accountsEnabled: state.accountsEnabled, user: state.user };
   Object.assign(state, snap, fresh);
   replaceNextHistory = true;
   setTimeout(() => { replaceNextHistory = false; }, 20000);
