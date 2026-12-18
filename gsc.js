@@ -8,7 +8,8 @@ const AUTH_URL = process.env.GOOGLE_AUTH_URL || 'https://accounts.google.com/o/o
 const TOKEN_URL = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token';
 const REVOKE_URL = process.env.GOOGLE_REVOKE_URL || 'https://oauth2.googleapis.com/revoke';
 const GSC_API = process.env.GSC_API_BASE || 'https://www.googleapis.com/webmasters/v3';
-const SCOPES = ['https://www.googleapis.com/auth/webmasters.readonly', 'openid', 'email'];
+const GA4_SCOPE = 'https://www.googleapis.com/auth/analytics.readonly'; // レポート機能（ga4.js）で使う
+const SCOPES = ['https://www.googleapis.com/auth/webmasters.readonly', GA4_SCOPE, 'openid', 'email'];
 
 // サーバー側（.env）に認証情報が設定されているか。設定されていれば、画面での入力は不要。
 function enabled() {
@@ -88,6 +89,7 @@ async function exchangeCode(cfg, code) {
     cfg, // 更新（リフレッシュ）時に使う。メモリ上にのみ保持し、画面には返さない
     tokens: { access_token: t.access_token, refresh_token: t.refresh_token, expires_at: Date.now() + (t.expires_in || 3600) * 1000 },
     email: emailFromIdToken(t.id_token),
+    scope: t.scope || '', // 実際に許可された権限（GA4の項目を外して連携した場合に分かるように）
     siteUrl: null,
     connectedAt: new Date().toISOString(),
   };
@@ -230,6 +232,46 @@ async function fetchPagePerformance(gsc) {
   return { periods: p, cur, prev };
 }
 
+// ---- レポート用 ----
+// 指定した日数の期間と、その直前の同じ日数の期間（GSCは2〜3日遅れるため、終了日は3日前）
+function reportPeriods(days) {
+  const end = new Date(Date.now() - 3 * 86400000);
+  const start = new Date(end.getTime() - (days - 1) * 86400000);
+  const pEnd = new Date(start.getTime() - 86400000);
+  const pStart = new Date(pEnd.getTime() - (days - 1) * 86400000);
+  return { cur: { startDate: ymd(start), endDate: ymd(end) }, prev: { startDate: ymd(pStart), endDate: ymd(pEnd) } };
+}
+
+// サイト全体の合計
+async function fetchTotals(gsc, period) {
+  const data = await gscFetch(gsc, `/sites/${encodeURIComponent(gsc.siteUrl)}/searchAnalytics/query`, { ...period });
+  const r = (data.rows || [])[0];
+  return r ? metricsOf(r) : { clicks: 0, impressions: 0, ctr: 0, position: null };
+}
+
+// 検索語の上位（クリックの多い順）
+async function fetchQueries(gsc, period, rowLimit = 20) {
+  const data = await gscFetch(gsc, `/sites/${encodeURIComponent(gsc.siteUrl)}/searchAnalytics/query`, { ...period, dimensions: ['query'], rowLimit });
+  return (data.rows || []).map((r) => ({ query: r.keys[0], ...metricsOf(r) }));
+}
+
+// 「表示はされているのに、順位が伸びきっていない」検索語（4位より下〜30位。表示の多い順）
+async function fetchOpportunityQueries(gsc, limit = 15) {
+  const rows = await fetchQueries(gsc, periods().cur, 500);
+  return rows.filter((q) => q.position > 4 && q.position <= 30).sort((a, b) => b.impressions - a.impressions).slice(0, limit);
+}
+
+// 1ページの、日ごとの実績（推移のグラフ用）。表示がなかった日は、行がない
+async function fetchDaily(gsc, pageUrl, period) {
+  const data = await gscFetch(gsc, `/sites/${encodeURIComponent(gsc.siteUrl)}/searchAnalytics/query`, {
+    ...period,
+    dimensions: ['date'],
+    rowLimit: 1000,
+    dimensionFilterGroups: [{ filters: [{ dimension: 'page', operator: 'equals', expression: pageUrl }] }],
+  });
+  return (data.rows || []).map((r) => ({ date: r.keys[0], ...metricsOf(r) }));
+}
+
 // 1ページの合計の実績（効果測定用）。期間を省略すると、直近28日
 async function fetchPageTotal(gsc, pageUrl, period = periods().cur) {
   const data = await gscFetch(gsc, `/sites/${encodeURIComponent(gsc.siteUrl)}/searchAnalytics/query`, {
@@ -263,4 +305,4 @@ async function revoke(gsc) {
   } catch { /* 失敗してもサーバー側のトークンは破棄する */ }
 }
 
-module.exports = { enabled, redirectUriFor, envConfig, configFromInput, buildAuthUrl, consumeState, exchangeCode, listSites, rankSites, fetchSummary, revoke, periods, normUrl, fetchPagePerformance, fetchPageTotal, fetchPageQueries };
+module.exports = { fetchDaily, GA4_SCOPE, getAccessToken, fetchPages, reportPeriods, fetchTotals, fetchQueries, fetchOpportunityQueries, enabled, redirectUriFor, envConfig, configFromInput, buildAuthUrl, consumeState, exchangeCode, listSites, rankSites, fetchSummary, revoke, periods, normUrl, fetchPagePerformance, fetchPageTotal, fetchPageQueries };

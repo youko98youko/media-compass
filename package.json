@@ -1,6 +1,6 @@
 {
   "name": "media-compass-saas-prototype",
-  "version": "1.0.6",
+  "version": "1.0.8",
   "private": true,
   "description": "メディアコンパス極 UX検証用プロトタイプ v1.06（本番仕様ではありません）",
   "main": "server.js",

@@ -245,11 +245,12 @@ function shell(innerHtml, { active = true } = {}) {
         ${state.accountsEnabled
           ? `<span class="${['measures', 'auth', 'articles', 'articlesPick', 'rewriteResult'].includes(state.screen) ? 'on' : ''}" data-nav="measures">施策管理</span>`
           : `<span class="${state.screen === 'monitoring' ? 'on' : ''}" data-nav="monitoring">記事一覧・監視</span>`}
+        ${state.accountsEnabled ? `<span class="${state.screen === 'report' ? 'on' : ''}" data-nav="report">レポート</span>` : ''}
         <span class="${state.screen === 'settings' ? 'on' : ''}" data-nav="settings">設定</span>
       </div>`;
   app.innerHTML = `
     <div class="appbar">
-      <span class="brand">メディアコンパス極<span class="ver">v1.06</span></span>
+      <span class="brand">メディアコンパス極<span class="ver">v1.08</span></span>
       ${navHtml}
       ${state.user ? `<span class="acct">👤 ${esc(state.user.username)} <a href="#" data-logout>ログアウト</a></span>` : ''}
       <span class="mode-badge ${state.aiEnabled ? 'ai' : 'sim'}"><span class="dot"></span>${state.aiEnabled ? `AI連携中（${esc(state.aiLabel)}）` : 'シミュレーションモード'}</span>
@@ -270,6 +271,7 @@ function shell(innerHtml, { active = true } = {}) {
       if (elm.dataset.nav === 'settings') renderSettings();
       if (elm.dataset.nav === 'measures') (state.user ? renderMeasures() : renderAuth());
       if (elm.dataset.nav === 'library') (state.user ? renderInfoLibrary() : renderAuth());
+      if (elm.dataset.nav === 'report') (state.user ? renderReport() : renderAuth());
     });
   });
 }
@@ -543,10 +545,32 @@ const PROFILE_FORM = [
   ['company', '会社名・屋号', '例：株式会社◯◯', 1],
   ['business', '事業内容', '例：中小企業向けのSEO支援とメディア運営', 2],
   ['services', '商品・サービス', '例：SEOツール、記事制作の代行、コンサルティング', 2],
-  ['customers', '主なお客様', '例：自社サイトを運営する中小企業の担当者', 2],
+  ['customers', '主なお客様（想定する読者・顧客）', '例：自社サイトを運営する中小企業の担当者', 2],
+  ['goal', 'メディアの目的', '例：問い合わせを増やす（集客・売上・認知拡大など）', 2],
+  ['focus', '特に集客を強化したいサービス', '例：SEOコンサルティング', 2],
+  ['area', '対象エリア', '例：全国／東京都内', 1],
+  ['competitors', '競合サイト', '例：https://競合A.example.com、競合B社（分かる範囲で）', 2],
   ['strengths', '強み・実績', '例：支援実績◯社。順位低下の原因調査が得意', 3],
-  ['avoid', '書いてはいけないこと・注意', '例：お客様の社名は出さない。料金は書かない', 2],
+  ['operation', '運用方針（公開頻度・予算・承認方法など）', '例：週2本公開。月の予算は◯円。公開前に必ず確認する（今は記録のみで、自動運用の設定は今後対応）', 2],
+  ['avoid', '書いてはいけないこと・注意（扱わないテーマ、使ってはいけない表現など）', '例：お客様の社名は出さない。料金は書かない', 2],
 ];
+
+// 一次情報の管理項目（情報源・有効期限・記事に使ってよいか）
+function metaFieldsHtml(prefix, x) {
+  const v = x || {};
+  return `<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;font-size:12px;color:var(--sub);">
+    <label style="flex:1;min-width:180px;">情報源（任意）<input class="${prefix}-note" type="text" maxlength="200" value="${esc(v.sourceNote || '')}" placeholder="例：社内の施工記録、社長へのヒアリング" style="${fieldStyle}"></label>
+    <label>有効期限（任意）<input class="${prefix}-exp" type="date" value="${esc(v.expiresAt || '')}" style="${fieldStyle}"></label>
+    <label style="align-self:flex-end;padding-bottom:8px;"><input class="${prefix}-ok" type="checkbox" ${v.publicOk === false ? '' : 'checked'}> 記事に使ってよい</label>
+  </div>`;
+}
+function readMetaFields(scope, prefix) {
+  return {
+    sourceNote: scope.querySelector(`.${prefix}-note`).value.trim(),
+    expiresAt: scope.querySelector(`.${prefix}-exp`).value,
+    publicOk: scope.querySelector(`.${prefix}-ok`).checked,
+  };
+}
 const areaStyle = 'width:100%;font-family:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;box-sizing:border-box;';
 
 function profileFieldsHtml(profile) {
@@ -600,15 +624,19 @@ function drawInfoLibrary() {
       return `<div class="card" data-item="${x.id}">
         <select class="pi-edit-cat" style="${selStyle}">${options(x.category)}</select>
         <textarea class="pi-edit-text" rows="3" maxlength="1500" style="${areaStyle}margin-top:6px;">${esc(x.text)}</textarea>
+        ${metaFieldsHtml('pi-edit', x)}
         <div class="btn-row"><button class="btn navy small" data-act="save">保存</button><button class="btn ghost small" data-act="cancel">キャンセル</button></div>
       </div>`;
     }
     return `<div class="card" data-item="${x.id}">
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <span class="pill blue">${esc(x.category)}</span>
-        <span class="pill ${x.source === 'hearing' ? 'ok' : 'grey'}">${x.source === 'hearing' ? 'ヒアリングで回答' : '手で登録'}</span>
-        <span style="font-size:11px;color:var(--sub);">${new Date(x.createdAt).toLocaleDateString('ja-JP')}</span>
+        <span class="pill ${x.source === 'manual' ? 'grey' : 'ok'}">${x.source === 'hearing' ? 'ヒアリングで回答' : x.source === 'setup' ? '最初の質問で回答' : '手で登録'}</span>
+        <span style="font-size:11px;color:var(--sub);">取得 ${new Date(x.createdAt).toLocaleDateString('ja-JP')}</span>
+        ${x.publicOk === false ? '<span class="pill grey">記事には使わない</span>' : ''}
+        ${x.expired ? '<span class="pill danger">期限切れ（AIに渡していません）</span>' : x.expiresAt ? `<span style="font-size:11px;color:var(--sub);">有効期限 ${esc(x.expiresAt)}</span>` : ''}
       </div>
+      ${x.sourceNote ? `<div style="font-size:11.5px;color:var(--sub);margin-top:4px;">情報源：${esc(x.sourceNote)}</div>` : ''}
       ${x.question ? `<div style="font-size:12px;color:var(--sub);margin-top:6px;">Q：${esc(x.question)}${x.themeTitle ? `（記事「${esc(x.themeTitle)}」で回答）` : ''}</div>` : ''}
       <div style="font-size:13.5px;margin-top:4px;white-space:pre-wrap;">${esc(x.text)}</div>
       <div class="btn-row">${x.id === libraryDeleting
@@ -632,13 +660,20 @@ function drawInfoLibrary() {
       <div class="card">
         <h3 style="margin:0 0 4px;">会社・サービスの情報 <span class="pill ${filled ? 'ok' : 'grey'}">${filled}／${PROFILE_FORM.length}項目</span></h3>
         ${profileFieldsHtml(data.profile)}
-        <div class="btn-row"><button class="btn navy small" id="pi-save-profile">会社の情報を保存</button></div>
+        <div id="pi-suggest-note" style="font-size:12px;color:var(--sub);margin-top:6px;"></div>
+        <div class="btn-row"><button class="btn navy small" id="pi-save-profile">会社の情報を保存</button><button class="btn outline small" id="pi-suggest">サイトの内容から、空欄の下書きをAIに作ってもらう</button></div>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 4px;">AIの質問に答える</h3>
+        <p style="font-size:12px;color:var(--sub);margin:0 0 8px;">記事とSearch Consoleの内容から、競合に勝つために必要な情報を、AIが質問にします。答えられるものだけで大丈夫です。</p>
+        <div class="btn-row"><button class="btn outline small" id="pi-setup">質問を見る →</button></div>
       </div>
       <div class="card">
         <h3 style="margin:0 0 6px;">一次情報を追加する</h3>
         <p style="font-size:12px;color:var(--sub);margin:0 0 8px;">実績、事例、お客様からの相談、現場で分かったことなど。1件に1つの内容を書くと、AIが使いやすくなります。</p>
         <select id="pi-new-cat" style="${selStyle}">${options(data.categories[0])}</select>
         <textarea id="pi-new-text" rows="3" maxlength="1500" placeholder="例：順位低下の相談では、原因が検索意図のずれであることが多い" style="${areaStyle}margin-top:6px;"></textarea>
+        <div id="pi-new-meta">${metaFieldsHtml('pi-new')}</div>
         <div id="pi-error" style="color:var(--danger);font-size:12.5px;margin-top:4px;"></div>
         <div class="btn-row"><button class="btn navy small" id="pi-add">追加する</button></div>
       </div>
@@ -661,15 +696,36 @@ function drawInfoLibrary() {
     state.mediaId = null;
     ensureWorkspace(state.registeredMedia).then(renderInfoLibrary).catch((err) => { if (!err.authExpired) showFatalError(err); });
   });
+  document.getElementById('pi-setup').addEventListener('click', () => run(async () => {
+    await ensureWorkspace(reg);
+    state.setupFrom = 'library';
+    renderSetupHearing();
+  }));
   document.getElementById('pi-save-profile').addEventListener('click', () => run(async () => {
     await saveProfile(reg.id, readProfileForm());
     await reload('会社の情報を保存しました');
+  }));
+  document.getElementById('pi-suggest').addEventListener('click', (e) => run(async () => {
+    e.target.disabled = true;
+    const note = document.getElementById('pi-suggest-note');
+    note.textContent = 'サイトの内容から、下書きを作っています…';
+    try {
+      await saveProfile(reg.id, readProfileForm()); // 入力済みの内容は先に保存して、空欄だけを埋める
+      await ensureWorkspace(reg);
+      const r = await mediaApi('POST', '/api/media/profile-suggest', { mediaId: state.mediaId });
+      const keys = Object.keys(r.suggestions);
+      keys.forEach((k) => { const el = app.querySelector(`[data-profile="${k}"]`); if (el && !el.value.trim()) el.value = r.suggestions[k]; });
+      note.textContent = keys.length ? `${keys.length}項目を、AIの下書きで入れました。AIの推定なので、内容を確認して、直してから「会社の情報を保存」を押してください。` : (r.mode === 'ai' ? '読み取れる内容がなく、下書きは作れませんでした。' : 'AIが使えないため、下書きは作れませんでした。');
+    } catch (err) {
+      note.textContent = '';
+      throw err;
+    } finally { e.target.disabled = false; }
   }));
   document.getElementById('pi-add').addEventListener('click', () => run(async () => {
     const text = document.getElementById('pi-new-text').value.trim();
     if (!text) { document.getElementById('pi-error').textContent = '内容を入力してください'; return; }
     await saveProfile(reg.id, readProfileForm());
-    await mediaApi('POST', `/api/registered-media/${reg.id}/primary`, { category: document.getElementById('pi-new-cat').value, text });
+    await mediaApi('POST', `/api/registered-media/${reg.id}/primary`, { category: document.getElementById('pi-new-cat').value, text, ...readMetaFields(document.getElementById('pi-new-meta'), 'pi-new') });
     await reload('一次情報を追加しました');
   }));
   app.querySelectorAll('[data-item]').forEach((card) => {
@@ -681,7 +737,7 @@ function drawInfoLibrary() {
       else if (act === 'delete') { libraryDeleting = id; libraryEditing = null; drawInfoLibrary(); }
       else if (act === 'cancel' || act === 'delete-no') { libraryEditing = null; libraryDeleting = null; drawInfoLibrary(); }
       else if (act === 'save') {
-        await mediaApi('PUT', `/api/registered-media/${reg.id}/primary/${id}`, { category: card.querySelector('.pi-edit-cat').value, text: card.querySelector('.pi-edit-text').value });
+        await mediaApi('PUT', `/api/registered-media/${reg.id}/primary/${id}`, { category: card.querySelector('.pi-edit-cat').value, text: card.querySelector('.pi-edit-text').value, ...readMetaFields(card, 'pi-edit') });
         const profile = libraryCtx.data.profile;
         libraryEditing = null;
         libraryCtx.data = await mediaApi('GET', `/api/registered-media/${reg.id}/primary`);
@@ -851,8 +907,8 @@ async function renderGscConnect() {
         <details style="margin:10px 0;">
           <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--sub);">発行の手順（約10分）</summary>
           <ol style="font-size:12.5px;line-height:1.8;margin:8px 0 0 18px;padding:0;">
-            <li><a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a>でプロジェクトを作成し、「Google Search Console API」を有効にする。</li>
-            <li>「APIとサービス」→「OAuth同意画面」を設定する（ユーザーの種類は「外部」。スコープは webmasters.readonly・openid・email。「テストユーザー」に、連携に使うGoogleアカウントを登録）。</li>
+            <li><a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a>でプロジェクトを作成し、「Google Search Console API」「Google Analytics Data API」「Google Analytics Admin API」を有効にする。</li>
+            <li>「APIとサービス」→「OAuth同意画面」を設定する（ユーザーの種類は「外部」。スコープは webmasters.readonly・analytics.readonly・openid・email。「テストユーザー」に、連携に使うGoogleアカウントを登録）。</li>
             <li>「認証情報」→「認証情報を作成」→「OAuthクライアントID」を選ぶ。種類は「ウェブアプリケーション」。</li>
             <li>「承認済みのリダイレクトURI」に、下の「登録するリダイレクトURI」を<b>そのまま</b>登録する。</li>
             <li>作成後に表示される「クライアントID」と「クライアントシークレット」を、下の欄に入力する。</li>
@@ -876,6 +932,7 @@ async function renderGscConnect() {
         <div class="eyebrow">STEP 0-2 ・ メディア理解（既存）</div>
         <h1>Google Search Console と連携します</h1>
         <p>連携すると、検索クエリ・掲載順位・ページ別の実績などのデータを取得できます。</p>
+        <p style="font-size:12.5px;">レポート機能のため、Google アナリティクス（GA4）の読み取りも、一緒に許可を求めます。認証画面で、<b>Search ConsoleとGoogle アナリティクスの両方にチェック</b>を入れてください。</p>
       </div>
       <div class="card">
         <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin-bottom:14px;">
@@ -926,7 +983,7 @@ async function renderGscConnect() {
       const res = await fetch('/api/gsc/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { errEl.textContent = data.error || '連携を開始できませんでした'; return; }
-      sessionStorage.setItem('mcGscReturn', JSON.stringify({ mediaId: state.mediaId, mediaState: state.mediaState, siteUrlInput: state.siteUrlInput, gscContext: state.gscContext }));
+      sessionStorage.setItem('mcGscReturn', JSON.stringify({ mediaId: state.mediaId, mediaState: state.mediaState, siteUrlInput: state.siteUrlInput, gscContext: state.gscContext, registeredMedia: state.registeredMedia }));
       location.href = data.url;
     } catch (err) {
       errEl.textContent = 'サーバーに接続できませんでした';
@@ -1269,11 +1326,14 @@ function renderExistingAnalysisResult() {
           </div>
         `).join('')}
         ` : ''}
-        <div class="btn-row"><button class="btn navy" id="go-direction">メディアの方向性を見る →</button><button class="btn ghost" id="analysis-back">← 分析をやり直す</button></div>
+        <div class="btn-row"><button class="btn navy" id="go-direction">${state.accountsEnabled && state.registeredMedia ? '次へ：一次情報を教える（スキップできます） →' : 'メディアの方向性を見る →'}</button><button class="btn ghost" id="analysis-back">← 分析をやり直す</button></div>
       </div>
     </div>
   `, { active: false, nav: false });
-  document.getElementById('go-direction').addEventListener('click', () => startDirectionIntent());
+  document.getElementById('go-direction').addEventListener('click', () => {
+    if (state.accountsEnabled && state.registeredMedia) { state.setupFrom = 'analysis'; renderSetupHearing(); }
+    else startDirectionIntent();
+  });
   document.getElementById('analysis-back').addEventListener('click', renderExistingUnderstand);
   pushHistory();
 }
@@ -1895,6 +1955,7 @@ async function renderSettings() {
         <p style="font-size:12.5px;color:var(--sub);margin:0 0 10px;">既存メディアの分析で、検索クエリ・掲載順位・ページ別の実績を取得するために使います（読み取り専用）。</p>
         ${gscBody}
       </div>
+      ${ga4CardHtml()}
       <div class="card">
         <h3 style="margin:0 0 4px;">WordPress</h3>
         <p style="font-size:12.5px;color:var(--sub);margin:0 0 10px;">接続すると、生成した記事を、WordPressに「下書き」として投稿できるようになります（3.17）。公開はWordPress側で行います。</p>
@@ -1940,6 +2001,7 @@ async function renderSettings() {
     </div>
   `, { active: false });
 
+  bindGa4Card();
   const mediaSel = document.getElementById('set-media');
   if (mediaSel) mediaSel.addEventListener('change', () => {
     state.registeredMedia = regList.find((x) => x.id === mediaSel.value) || state.registeredMedia;
@@ -3790,6 +3852,8 @@ const SCREEN_RENDERERS = {
   monitoring: renderMonitoring,
   fixDetail: renderFixDetail,
   settings: renderSettings,
+  report: renderReport,
+  setupHearing: () => renderSetupHearing(),
   measures: renderMeasures,
   auth: () => renderAuth(),
 };

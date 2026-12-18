@@ -21,6 +21,8 @@ const images = require('./images');
 const wordpress = require('./wordpress');
 const rewrite = require('./rewrite');
 const primary = require('./primary');
+const setupHearing = require('./setup-hearing');
+const report = require('./report');
 const crypto = require('crypto');
 
 const app = express();
@@ -364,7 +366,7 @@ function loadGsc(req, m) {
   if (!m.gsc && req.user) {
     const saved = accounts.getIntegration(req.user.id, 'gsc');
     if (saved) {
-      m.gsc = { cfg: saved.cfg, tokens: saved.tokens, email: saved.email, siteUrl: saved.siteUrl || null, connectedAt: saved.connectedAt };
+      m.gsc = { cfg: saved.cfg, tokens: saved.tokens, email: saved.email, scope: saved.scope || '', siteUrl: saved.siteUrl || null, connectedAt: saved.connectedAt };
       m.gscCfg = saved.cfg;
     }
   }
@@ -380,7 +382,7 @@ function applyRegisteredSite(req, m) {
 
 function saveGsc(req, m) {
   if (req.user && m.gsc) {
-    accounts.setIntegration(req.user.id, 'gsc', { cfg: m.gsc.cfg, tokens: m.gsc.tokens, email: m.gsc.email, siteUrl: m.gsc.siteUrl, connectedAt: m.gsc.connectedAt });
+    accounts.setIntegration(req.user.id, 'gsc', { cfg: m.gsc.cfg, tokens: m.gsc.tokens, email: m.gsc.email, scope: m.gsc.scope || '', siteUrl: m.gsc.siteUrl, connectedAt: m.gsc.connectedAt });
   }
 }
 
@@ -1334,6 +1336,7 @@ app.post('/api/article/export-html', (req, res) => {
       filename: img ? `image-${n}-${b.role === 'hero' ? 'hero' : 'inline'}.${img.mime === 'image/png' ? 'png' : 'jpg'}` : null,
     });
   });
+  report.recordExport(s); // 手で貼り付けて公開する記事も、レポートの一覧に残す（URLは、公開後に画面で登録する）
   res.json({ title: s.article.title, html: wordpress.blocksToHtml(blocks, {}, { placeholders: true }), images: imageList });
 });
 
@@ -1396,6 +1399,7 @@ app.post('/api/publish', async (req, res) => {
     try {
       const info = await publishToWordPress(s, wp);
       rewrite.onDraftSaved(s, info); // リライトの施策なら、「確認待ち」にして、下書きの情報を記録する
+      report.recordDraft(s, info); // 新しく作った記事は、レポートで追えるように記録する
       return res.json(info);
     } catch (e) {
       console.warn('[WordPress投稿失敗]', e.message);
@@ -1467,6 +1471,12 @@ rewrite.install(app, { ownedMedia, loadWp, loadGsc, applyRegisteredSite, getStru
 
 // 会社情報・一次情報の登録と編集
 primary.install(app, { onChange: refreshThemes });
+
+// メディアを設定するときの、一次情報の聞き取り
+setupHearing.install(app, { ownedMedia, getStructured, contentMaterial, loadGsc, applyRegisteredSite, onChange: refreshThemes });
+
+// GA4とSearch Consoleのレポート（このシステムで作った記事の実績を含む）
+report.install(app, { ownedMedia, loadGsc, applyRegisteredSite, loadWp });
 
 // 会社情報や一次情報を手で変えたメディアは、記事テーマの提案を、次に開いたときに作り直す。
 // （いま表示中のテーマは残す。消すと、画面のテーマを選べなくなるため。ヒアリングの回答では作り直さない）

@@ -435,7 +435,22 @@ function htmlToOutline(html, { maxChars = 14000 } = {}) {
 }
 
 // 接続方式（REST API／XML-RPC）に合わせて、画像のアップロードと下書きの保存を切り替える
+// 記事の現在の状態と、公開URL（レポートで使う）。記事が削除されていれば { status: 'deleted' }
+async function getPostStatus(cfg, id) {
+  try {
+    if (cfg.method === 'xmlrpc') {
+      const p = await xmlrpc(cfg, 'wp.getPost', [cfg.blogId, cfg.username, cfg.password, Number(id), ['post_title', 'link', 'post_status', 'post_date_gmt']], { timeoutMs: 20000 });
+      return { status: p.post_status, url: p.link, title: String(p.post_title || ''), publishedAt: xmlDate(p.post_date_gmt) };
+    }
+    const p = await request(cfg, `/wp/v2/posts/${Number(id)}?context=edit&_fields=id,title,link,status,date_gmt`, { timeoutMs: 20000 });
+    return { status: p.status, url: p.link, title: String(p.title?.raw ?? plainText(p.title?.rendered)), publishedAt: p.date_gmt ? `${p.date_gmt}Z` : null };
+  } catch (e) {
+    if (e.status === 404 || /Invalid post ID|無効な投稿 ?ID/i.test(e.message)) return { status: 'deleted' };
+    throw e;
+  }
+}
+
 const uploadMedia = (cfg, args) => (cfg.method === 'xmlrpc' ? uploadMediaXmlRpc(cfg, args) : uploadMediaRest(cfg, args));
 const saveDraft = (cfg, args) => (cfg.method === 'xmlrpc' ? saveDraftXmlRpc(cfg, args) : saveDraftRest(cfg, args));
 
-module.exports = { connect, connectXmlRpc, uploadMedia, blocksToHtml, saveDraft, listPublishedPosts, getPostContent, htmlToOutline };
+module.exports = { connect, connectXmlRpc, uploadMedia, blocksToHtml, saveDraft, listPublishedPosts, getPostContent, getPostStatus, htmlToOutline };

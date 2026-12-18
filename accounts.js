@@ -353,7 +353,13 @@ function install(app) {
       if (input.siteUrl && mediaList(req.user).some((x) => x !== m && x.siteUrl.toLowerCase() === input.siteUrl.toLowerCase())) {
         return res.status(409).json({ error: 'このサイトURLは、すでに別のメディアとして登録されています' });
       }
-      if (input.siteUrl && input.siteUrl !== m.siteUrl) m.gscSiteUrl = null; // サイトが変わったら、GSCのサイト選択はやり直す
+      if (input.siteUrl && input.siteUrl !== m.siteUrl) {
+        // サイトが変わったら、GSCのサイトとGA4のプロパティの選択はやり直す。前のサイト向けの質問も作り直す
+        m.gscSiteUrl = null;
+        m.ga4PropertyId = null;
+        m.ga4PropertyName = null;
+        delete m.setupQuestions;
+      }
       Object.assign(m, input);
       save();
       res.json({ media: mediaView(m) });
